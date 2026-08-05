@@ -54,17 +54,57 @@ With the settings file `bin/fm-spawn.sh` writes to `<worktree>/.claude/settings.
 the same command plus a follow-up edit reported `"permission_denials": []` and left the file containing `goodbye`.
 The follow-up edit matters on its own: answering the interactive dialog with *allow all edits in this directory for this session* did not cover the next write to the same file, so a long report stalled repeatedly.
 
-Two properties of the syntax are load-bearing.
-An absolute path in a permission rule takes the double-slash form, so `/x/y` is written `//x/y`.
-`additionalDirectories` moves the workspace boundary and the `allow` rules answer the permission gate; the allow rules alone were sufficient for the write on this version, and both are kept because they close different gates and name the same single directory.
+### What in the grant is actually load-bearing
 
-Claude matches these rules by path string, so the spelling matters.
-The measurement above used the physically-resolved path on both sides, but the brief hands the worker the logical `$DATA/<task-id>` path, and the two diverge whenever `FM_HOME` or `FM_DATA_OVERRIDE` carries a symlinked component.
-`bin/fm-spawn.sh` therefore emits the rules and the `additionalDirectories` entry for both spellings when they differ, and one set when they are identical.
-Both spellings name the same single directory, so the scope below is unchanged; `tests/fm-spawn-launch-gates.test.sh` pins that by resolving every authorized path and requiring it to land inside that one task directory.
+The run above passes with the whole grant present, which does not by itself say which part carried it.
+These variants isolate that, on the same version and one fixture, each asking the Write tool to create a file that does not yet exist, with the operator's user settings excluded:
+
+| Grant under test | Result |
+| --- | --- |
+| `Read`+`Edit`+`Write`, double-slash, with `additionalDirectories` | created, no denial |
+| `Read`+`Edit`+`Write`, double-slash, no `additionalDirectories` | created, no denial |
+| `Read`+`Edit`+`Write`, single-slash, with `additionalDirectories` | refused, `Write` |
+| `additionalDirectories` alone | refused, `Write` |
+| `Read`+`Write`, no `Edit`, double-slash | refused, `Write` |
+| `Write` alone, double-slash | refused, `Write` |
+| nothing | refused, `Write` |
+
+Three facts follow, and `bin/fm-spawn.sh` depends on all three.
+
+The double-slash form is required rather than cosmetic: the identical rules spelled with one leading slash are refused.
+The `allow` rules are what answer the permission gate, and `additionalDirectories` alone does not grant the write; it is kept because it moves the workspace boundary, which is a different gate.
+All three verbs are required together: creating a file the Write tool has never seen is refused unless `Edit` is granted as well, so trimming the triple to `Write`, or even to `Read`+`Write`, silently restores the prompt.
+
+That last row is the grain of truth in "file creation is governed differently from writing".
+Creation is not a separate gate that the `Write` rule fails to cover, but it does consult the `Edit` rule, so a grant reasoned about as write-only does not work.
+
+What the grant does depend on is the agent's working directory.
+`<worktree>/.claude/settings.local.json` is discovered from the directory claude starts in, so the same command run from a directory other than that worktree was refused with `"permission_denials": ["Write"]` and created nothing, while the grant file sat untouched in the worktree.
+A spawn whose agent does not actually start in the worktree recorded in `state/<id>.meta` therefore meets the full prompt even though the grant was written correctly.
+That divergence is a spawn-geometry defect rather than a permission-syntax one, and it is tracked separately; the grant itself is correct wherever the geometry holds.
+
+The brief hands the worker the logical `$DATA/<task-id>` path, which diverges from the physically-resolved one whenever `FM_HOME` or `FM_DATA_OVERRIDE` carries a symlinked component.
+`bin/fm-spawn.sh` emits the rules and the `additionalDirectories` entry for both spellings when they differ, and one set when they are identical.
+On 2.1.222 that redundancy is belt-and-braces rather than strictly required: granting only the logical `/var/...` spelling while the write target resolved to `/private/var/...` was allowed, so this version reconciles a symlinked component instead of comparing the strings literally.
+It is kept because it costs one duplicate entry naming the same directory and does not depend on that reconciliation continuing.
+Both spellings name the same single directory, so the scope below is unchanged; `tests/fm-spawn-launch-gates.test.sh` pins that by resolving every authorized path and requiring it to land inside one of this task's own directories.
 
 Scope, same version and fixture: a write to the sibling `<home>/data/other-task/` was refused with `"permission_denials": ["Write"]` and created nothing.
-The grant reaches this task's directory and no other part of `data/`, no backlog, and no `state/`.
+The grant reaches this task's own directories and no other part of `data/`, no backlog, and no `state/`.
+
+## claude: writing this task's own scratch directory
+
+The report is not the only write a worker makes outside its worktree.
+`bin/fm-spawn.sh` provisions a per-task temp root, hands it to the worker as `FM_TASK_TMP` (and its Go-facing `GOTMPDIR` child), and `bin/fm-teardown.sh` removes it, so probe clients, step files, and other scratch artifacts belong there.
+That root sits outside the worktree, so before it was granted every write to it was a separate approval prompt, and iterative work stalled on each one.
+
+Verified 2026-08-05 against claude 2.1.222 (Claude Code), same fixture and same excluded-user-settings measurement as above, driven by `tests/fm-launch-gates-live-e2e.test.sh` against artifacts a real `bin/fm-spawn.sh` run produced.
+Creating `<tasktmp>/probe.txt` and then editing it in the same run reported `"permission_denials": []` and left the file holding the edited value.
+The create-then-edit shape is the one that matters, because the repeat write is where iterative scratch work actually stalled.
+
+Scope, same run: a write to a neighbouring `/tmp/fm-<other>/` root was refused with `"permission_denials": ["Write"]` and created nothing.
+The grant names this task's own root only; `/tmp` itself, any parent, and any other task's root stay ungranted, and `tests/fm-spawn-launch-gates.test.sh` pins that a whole-temp-directory entry never appears.
+`/tmp` is a symlink on macOS and a real directory on most Linux hosts, so this root carries the same two-spelling treatment as the task data directory, resolved at spawn time rather than assumed per platform.
 
 ## claude: workspace trust
 

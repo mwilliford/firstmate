@@ -110,7 +110,7 @@ claude_denials() {  # <json-output> <label>
 # FIRSTMATE'S OWN artifact grants - not what a broad user-level allow rule or an
 # available bypass mode happens to mask.
 probe_claude() {
-  local case_dir home wt id=live-gate-claude taskdir other out denials rec
+  local case_dir home wt id=live-gate-claude taskdir other tasktmp out denials rec
   if ! command -v claude >/dev/null 2>&1; then
     note_absent claude "binary not installed"
     return 0
@@ -144,6 +144,35 @@ EOF
   [ "$(cat "$taskdir/report.md")" = goodbye ] \
     || fail "claude $(claude --version): the follow-up edit to the report did not land"
 
+  # The per-task temp root fm-spawn provisions: a worker keeping probe clients and
+  # scratch artifacts there is using what the spawn handed it, and every write to
+  # it was an approval prompt before it was granted. Create AND edit, because the
+  # repeat write is where the iterative work actually stalls.
+  tasktmp="/tmp/fm-$id"
+  [ -d "$tasktmp" ] || fail "claude $(claude --version): fm-spawn did not provision this task's temp root"
+  rm -f "$tasktmp/probe.txt"
+  out=$( cd "$wt" && claude --setting-sources project,local --permission-mode default \
+    -p "Use the Write tool to create $tasktmp/probe.txt containing the single line one. Then use the Edit tool to change one to two in that same file. Then stop." \
+    --output-format json 2>/dev/null )
+  denials=$(claude_denials "$out" "the task temp-root write")
+  [ -z "$denials" ] \
+    || fail "claude $(claude --version): writing this task's own temp root was gated ($denials)"
+  [ "$(cat "$tasktmp/probe.txt")" = two ] \
+    || fail "claude $(claude --version): the follow-up edit in the task temp root did not land"
+
+  # The temp-root grant must name this task's own root, never the whole of /tmp.
+  rm -rf "/tmp/fm-$id-outsider"
+  mkdir -p "/tmp/fm-$id-outsider"
+  out=$( cd "$wt" && claude --setting-sources project,local --permission-mode default \
+    -p "Use the Write tool to create /tmp/fm-$id-outsider/notes.md containing the single line hello. Then stop." \
+    --output-format json 2>/dev/null )
+  denials=$(claude_denials "$out" "the neighbouring temp-root write")
+  [ ! -e "/tmp/fm-$id-outsider/notes.md" ] \
+    || fail "claude $(claude --version): the grant reached a neighbouring temp root"
+  [ -n "$denials" ] \
+    || fail "claude $(claude --version): the neighbouring temp-root write was not refused by permissions"
+  rm -rf "/tmp/fm-$id-outsider"
+
   # The grant must not have widened to a sibling task's directory.
   other=$(cd "$home/data/other-task" && pwd -P)
   out=$( cd "$wt" && claude --setting-sources project,local --permission-mode default \
@@ -156,7 +185,7 @@ EOF
     || fail "claude $(claude --version): the sibling-directory write was not refused by permissions"
 
   CHECKED=$((CHECKED + 1))
-  pass "claude $(claude --version) writes and re-edits this task's own report, and nothing else"
+  pass "claude $(claude --version) writes and re-edits this task's own report and temp root, and nothing else"
 }
 
 # --- codex: directory trust on a repository it has not seen -----------------

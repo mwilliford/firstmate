@@ -1800,6 +1800,9 @@ fi
 
 # Per-task temp root: /tmp/fm-<id>/ with Go's build temp nested at gotmp/. Go won't
 # create GOTMPDIR, so mkdir before it is used; fm-teardown removes the whole root.
+# Exported to the pane as FM_TASK_TMP for the agent and GOTMPDIR for Go, and
+# pre-authorized for claude below, so the scratch directory the brief points a
+# worker at is the same one the grant covers and teardown cleans.
 # Nested (not a bare /tmp/fm-<id>/gotmp) so other per-task temp can live alongside
 # later, and teardown cleans one deterministic path. GOTMPDIR (not TMPDIR) is the
 # targeted knob: TMPDIR is too broad (affects every program's temp, not just Go's).
@@ -1886,12 +1889,29 @@ if [ "$KIND" != secondmate ]; then
       # the LOGICAL spelling while BRIEF_DIR_REAL is the physical one, so when the
       # two differ both spellings of that same single directory are authorized -
       # a second name for the same directory, not a wider grant.
+      #
+      # This task's own temp root (TASK_TMP) is authorized on the same terms and
+      # for the same reason. Firstmate creates that directory for this task,
+      # hands it to the worker as FM_TASK_TMP/GOTMPDIR, and fm-teardown removes
+      # it, so a worker keeping its probe clients and scratch artifacts there is
+      # using what the spawn provisioned - but it sits outside the worktree, so
+      # without a rule every write to it costs an approval. Only this task's own
+      # root is named: /tmp itself, any parent, and any other task's root stay
+      # ungranted. /tmp is a symlink on macOS, so this directory has the same two
+      # spellings the brief directory can have and is authorized the same way.
       # Absolute permission-rule paths take claude's double-slash form.
       claude_allow=
       claude_dirs=
       claude_taskdirs="$BRIEF_DIR_REAL"
       if [ "$BRIEF_DIR_LOGICAL" != "$BRIEF_DIR_REAL" ]; then
-        claude_taskdirs="$BRIEF_DIR_REAL"$'\n'"$BRIEF_DIR_LOGICAL"
+        claude_taskdirs="$claude_taskdirs"$'\n'"$BRIEF_DIR_LOGICAL"
+      fi
+      if [ -n "${TASK_TMP:-}" ]; then
+        claude_taskdirs="$claude_taskdirs"$'\n'"$TASK_TMP"
+        TASK_TMP_REAL=$(cd "$TASK_TMP" 2>/dev/null && pwd -P) || TASK_TMP_REAL=
+        if [ -n "$TASK_TMP_REAL" ] && [ "$TASK_TMP_REAL" != "$TASK_TMP" ]; then
+          claude_taskdirs="$claude_taskdirs"$'\n'"$TASK_TMP_REAL"
+        fi
       fi
       while IFS= read -r taskdir; do
         case "$taskdir" in /*) : ;; *) continue ;; esac
@@ -2209,6 +2229,11 @@ fi
 # process (go build, go test, ...) inherit it. Sent before the launch command so
 # the env is set when the agent starts; the brief sleep lets the export land.
 spawn_send_text_line "$T" "export GOTMPDIR=$TASK_TMP/gotmp"
+# FM_TASK_TMP names the same per-task root for the AGENT rather than for Go. It
+# is the scratch directory the brief points the worker at, and the one the claude
+# pre-authorization above grants, so a worker that uses it never pays an approval
+# prompt for ordinary scratch work and teardown still removes every trace.
+spawn_send_text_line "$T" "export FM_TASK_TMP=$TASK_TMP"
 # Send through the exact channel that already ships GOTMPDIR, so every backend
 # and harness - ship, scout, and secondmate - gets it before launch. Skipped
 # entirely when trace context is off.

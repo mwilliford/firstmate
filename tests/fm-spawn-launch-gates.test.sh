@@ -116,6 +116,24 @@ task_dir_spellings() {  # <logical-data-dir> <task-id>
   fi
 }
 
+# The per-task temp root fm-spawn provisions, and how many spellings of it the
+# settings file must carry. /tmp is a symlink on macOS and a real directory on
+# most Linux hosts, so whether the logical and physical names differ is a host
+# fact, not a constant.
+task_tmp_dir() {  # <task-id>
+  printf '/tmp/fm-%s\n' "$1"
+}
+
+task_tmp_spellings() {  # <task-id>
+  local t
+  t=$(task_tmp_dir "$1")
+  if [ "$t" = "$(real_path "$t" 2>/dev/null || printf '%s\n' "$t")" ]; then
+    printf '1\n'
+  else
+    printf '2\n'
+  fi
+}
+
 # Every path a settings file authorizes, one per line: the additionalDirectories
 # entries plus the directory prefix of each permission rule.
 authorized_paths() {  # <settings-file>
@@ -125,8 +143,30 @@ authorized_paths() {  # <settings-file>
   ' "$1"
 }
 
+# The scope proof: every authorized path, resolved physically so the check is
+# independent of which spelling it was written in, must land inside one of this
+# task's own directories. Callers count the paths first, so this can never pass
+# by inspecting nothing.
+assert_authorization_scope() {  # <settings-file> <allowed-root>...
+  local settings=$1 p r ok
+  shift
+  while IFS= read -r p; do
+    [ -n "$p" ] || continue
+    p=$(real_path "$p" 2>/dev/null || printf '%s\n' "$p")
+    ok=0
+    for r in "$@"; do
+      case "$p" in
+        "$r"|"$r"/*) ok=1 ;;
+      esac
+    done
+    [ "$ok" = 1 ] || fail "authorization escapes this task's own directories: '$p'"
+  done <<EOF
+$(authorized_paths "$settings")
+EOF
+}
+
 test_claude_preauthorizes_only_this_tasks_own_data_directory() {
-  local rec id=gate-cl-1 out settings taskdir p count spellings
+  local rec id=gate-cl-1 out settings taskdir tmpdir count spellings tmpspellings roots
   rec=$(make_spawn_case claude-scope claude "$id" gate-cl-1-sibling)
   read_case_record "$rec"
 
@@ -138,39 +178,61 @@ test_claude_preauthorizes_only_this_tasks_own_data_directory() {
   jq -e . "$settings" >/dev/null || fail "claude settings file is not valid JSON"
 
   taskdir="$(real_path "$HOME_DIR/data")/$id"
+  tmpdir=$(real_path "$(task_tmp_dir "$id")")
   spellings=$(task_dir_spellings "$HOME_DIR/data" "$id")
-  [ "$(jq -r '.permissions.additionalDirectories | length' "$settings")" = "$spellings" ] \
-    || fail "expected $spellings additional directory entry/entries"
+  tmpspellings=$(task_tmp_spellings "$id")
+  roots=$((spellings + tmpspellings))
+  [ "$(jq -r '.permissions.additionalDirectories | length' "$settings")" = "$roots" ] \
+    || fail "expected $roots additional directory entries"
   jq -e --arg d "$taskdir" '.permissions.additionalDirectories | index($d)' "$settings" >/dev/null \
     || fail "additional directories do not name this task's own data directory"
 
   # Read, Edit, and Write together are what a report costs: create it, then keep
   # editing the same file. A missing Edit rule is the observed repeat-prompt.
   count=$(jq -r '[.permissions.allow[] | select(startswith("Read(") or startswith("Edit(") or startswith("Write("))] | length' "$settings")
-  [ "$count" = "$((spellings * 3))" ] || fail "expected Read, Edit, and Write rules per spelling, got $count"
+  [ "$count" = "$((roots * 3))" ] || fail "expected Read, Edit, and Write rules per spelling, got $count"
 
-  # The scope proof: nothing authorized may reach outside this task's directory,
-  # so no sibling task's material, no other part of data/, and no fleet state.
-  # Resolving each authorized path physically makes the proof independent of which
-  # spelling it was written in. Count first, so the loop below can never pass by
-  # inspecting nothing.
+  # Nothing authorized may reach outside this task's own data directory and temp
+  # root, so no sibling task's material, no other part of data/, and no fleet
+  # state. Count first, so the scope walk can never pass by inspecting nothing.
   count=$(authorized_paths "$settings" | grep -c .)
-  [ "$count" = "$((spellings * 4))" ] || fail "expected $((spellings * 4)) authorized paths to inspect, got $count"
-  while IFS= read -r p; do
-    [ -n "$p" ] || continue
-    p=$(real_path "$p" 2>/dev/null || printf '%s\n' "$p")
-    case "$p" in
-      "$taskdir"|"$taskdir"/*) : ;;
-      *) fail "authorization escapes this task's directory: '$p'" ;;
-    esac
-  done <<EOF
-$(authorized_paths "$settings")
-EOF
-  pass "claude pre-authorizes this task's own data directory and nothing wider"
+  [ "$count" = "$((roots * 4))" ] || fail "expected $((roots * 4)) authorized paths to inspect, got $count"
+  assert_authorization_scope "$settings" "$taskdir" "$tmpdir"
+  pass "claude pre-authorizes this task's own data directory and temp root, and nothing wider"
+}
+
+test_claude_preauthorizes_this_tasks_own_temp_root() {
+  local rec id=gate-cl-6 other=gate-cl-6-sibling out settings tmpdir
+  rec=$(make_spawn_case claude-tasktmp claude "$id" "$other")
+  read_case_record "$rec"
+
+  out=$(run_scout_spawn "$HOME_DIR" "$WT_DIR" "$FAKEBIN_DIR" "$LAUNCH_LOG" "$id" "$PROJ_DIR")
+  expect_code 0 $? "claude scout spawn should succeed: $out"
+
+  settings="$WT_DIR/.claude/settings.local.json"
+  tmpdir=$(task_tmp_dir "$id")
+
+  # The temp root fm-spawn provisions is where a worker naturally keeps probe
+  # clients and scratch artifacts, and it sits outside the worktree: ungranted,
+  # every write to it costs an approval the captain has to clear by hand.
+  jq -e --arg d "$tmpdir" '.permissions.additionalDirectories | index($d)' "$settings" >/dev/null \
+    || fail "this task's own temp root is not authorized"
+  jq -e --arg g "Write(//${tmpdir#/}/**)" '.permissions.allow | index($g)' "$settings" >/dev/null \
+    || fail "no Write rule for this task's own temp root"
+  jq -e --arg g "Edit(//${tmpdir#/}/**)" '.permissions.allow | index($g)' "$settings" >/dev/null \
+    || fail "no Edit rule for this task's own temp root"
+
+  # Widening to a parent is the failure this grant must not become: /tmp itself
+  # would reach every other task's scratch and every unrelated program's temp.
+  jq -e '[.permissions.additionalDirectories[] | select(. == "/tmp" or . == "/private/tmp")] | length == 0' \
+    "$settings" >/dev/null || fail "the grant widened to the whole temp directory"
+  assert_not_contains "$(cat "$settings")" "fm-$other" \
+    "another task's temp root must stay unreachable"
+  pass "the temp root grant names exactly this task's own directory"
 }
 
 test_claude_authorizes_both_spellings_of_one_task_directory() {
-  local rec id=gate-cl-5 sibling=gate-cl-5-sibling out settings link logical physical p count
+  local rec id=gate-cl-5 sibling=gate-cl-5-sibling out settings link logical physical count tmpdir tmpspellings
   rec=$(make_spawn_case claude-symlinked-data claude "$id" "$sibling")
   read_case_record "$rec"
 
@@ -201,21 +263,15 @@ test_claude_authorizes_both_spellings_of_one_task_directory() {
     || fail "no Write rule for the logical spelling"
 
   # Two spellings of one directory is not a wider grant: every authorized path
-  # must still resolve inside that single task directory, and the sibling task
-  # must stay unreachable through either name.
+  # must still resolve inside that single task directory or this task's own temp
+  # root, and the sibling task must stay unreachable through either name.
+  tmpdir=$(real_path "$(task_tmp_dir "$id")")
+  tmpspellings=$(task_tmp_spellings "$id")
   count=$(authorized_paths "$settings" | grep -c .)
-  [ "$count" = 8 ] || fail "expected 8 authorized paths to inspect, got $count"
-  while IFS= read -r p; do
-    [ -n "$p" ] || continue
-    p=$(real_path "$p" 2>/dev/null || printf '%s\n' "$p")
-    case "$p" in
-      "$physical"|"$physical"/*) : ;;
-      *) fail "authorization escapes this task's directory: '$p'" ;;
-    esac
-  done <<EOF
-$(authorized_paths "$settings")
-EOF
-  assert_not_contains "$(cat "$settings")" "$sibling" \
+  [ "$count" = "$(((2 + tmpspellings) * 4))" ] \
+    || fail "expected $(((2 + tmpspellings) * 4)) authorized paths to inspect, got $count"
+  assert_authorization_scope "$settings" "$physical" "$tmpdir"
+  assert_not_contains "$(cat "$settings")" "/data/$sibling" \
     "a sibling task's directory must stay unreachable through either spelling"
   pass "both spellings of the one task directory are authorized and nothing wider"
 }
@@ -252,7 +308,8 @@ test_claude_preauthorization_converges_on_respawn() {
   second=$(jq -cS .permissions "$settings")
 
   [ "$first" = "$second" ] || fail "respawn changed the authorization"$'\n'"first:  $first"$'\n'"second: $second"
-  [ "$(jq -r '.permissions.allow | length' "$settings")" = "$(( $(task_dir_spellings "$HOME_DIR/data" "$id") * 3 ))" ] \
+  [ "$(jq -r '.permissions.allow | length' "$settings")" \
+    = "$(( ($(task_dir_spellings "$HOME_DIR/data" "$id") + $(task_tmp_spellings "$id")) * 3 ))" ] \
     || fail "respawn accumulated duplicate permission rules"
   pass "a respawn into the same worktree converges on the same authorization"
 }
@@ -366,6 +423,7 @@ test_codex_launch_without_a_repository_root_stays_unchanged() {
 }
 
 test_claude_preauthorizes_only_this_tasks_own_data_directory
+test_claude_preauthorizes_this_tasks_own_temp_root
 test_claude_authorizes_both_spellings_of_one_task_directory
 test_claude_preauthorization_keeps_the_busy_state_hooks
 test_claude_preauthorization_converges_on_respawn

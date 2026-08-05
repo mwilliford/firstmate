@@ -314,7 +314,9 @@ The report is the only thing that survives, so anything worth keeping must be in
 
 # Rules
 1. Never push to any remote and never open a PR.
-2. Stay inside this worktree; the only files you may write outside it are the report and the status file below.
+2. Stay inside this worktree; the only files you may write outside it are the report, the status file below, and your own scratch directory \`\$FM_TASK_TMP\`.
+   Keep probe clients, step files and scratch artifacts in the worktree or in \`\$FM_TASK_TMP\` - both are pre-authorized and both are cleaned up for you.
+   Writing scratch anywhere else can stall you on an approval prompt the captain has to clear by hand.
 3. Use gh-axi for GitHub operations and chrome-devtools-axi for browser operations.
 4. Report status by appending one line:
    \`echo "{state}: {one short line}" >> $STATUS_FILE\`
@@ -426,7 +428,9 @@ If the top-level path is the primary checkout or not the worktree you were launc
 
 # Rules
 $RULE1
-2. Stay inside this worktree; modify nothing outside it.
+2. Stay inside this worktree; the only files you may write outside it are the status file below and your own scratch directory \`\$FM_TASK_TMP\`.
+   Keep probe clients, step files and scratch artifacts in the worktree or in \`\$FM_TASK_TMP\` - both are pre-authorized and both are cleaned up for you.
+   Writing scratch anywhere else can stall you on an approval prompt the captain has to clear by hand.
 3. Use gh-axi for GitHub operations and chrome-devtools-axi for browser operations.
 4. Report status by appending one line:
    \`echo "{state}: {one short line}" >> $STATUS_FILE\`
