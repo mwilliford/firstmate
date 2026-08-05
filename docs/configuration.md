@@ -337,11 +337,12 @@ For direct client invocations, environment values override `.env`; bootstrap act
 The locked session-start bootstrap step turns the token into local generated state.
 It writes `state/x-watch.check.sh`, a byte-static identity shim for `bin/fm-x-poll.sh`, and `config/x-mode.env`, which exports `FM_CHECK_INTERVAL=30` for watcher processes in that home.
 The watcher accepts the shim only when its bytes match the expected generated content, then invokes the trusted repository poll script directly instead of executing state-file source.
-This section is the single owner of the X-mode cadence contract: an X instance polls every 30 seconds instead of the default 300, only an X instance speeds up because a non-X home has no `config/x-mode.env`, and the session-start supervision operating block includes the cadence instruction when that file exists.
+This section is the single owner of that cadence contract, and the [Slack relay](#slack-relay-env) shares the one generated artifact rather than adding a second: a home with either relay opted in polls every 30 seconds instead of the default 300, a home with neither has no `config/x-mode.env` and keeps the default, and the session-start supervision operating block includes the cadence instruction when that file exists.
 The active primary-harness supervision protocol owns how that sourced cadence reaches the watcher process.
 Because `bin/fm-watch.sh` reads `FM_CHECK_INTERVAL` only at process start, a cadence transition - opt-in while a watcher is already running, or opt-out - is applied by restarting the home-scoped watcher through the emitted harness protocol; bootstrap deliberately never restarts the watcher itself.
-While away mode is active the daemon owns the watcher and its default cadence applies; away-mode X cadence is a deferred follow-up.
-When the token is removed or empty, the next locked session-start bootstrap step removes those artifacts.
+While away mode is active the daemon owns the watcher and its default cadence applies; away-mode relay cadence is a deferred follow-up for both relays.
+When the token is removed or empty, the next locked session-start bootstrap step removes the shim.
+Each relay's opt-out removes only its own poll shim, so the shared `config/x-mode.env` is removed only once neither relay is on; while the other relay still steers the home the 30s cadence deliberately survives, and bootstrap reports that rather than claiming a return to the default cadence.
 Steady-state off is silent and writes nothing.
 X mode remains additive to non-X lifecycle behavior: homes without the generated artifacts keep the default watcher cadence and do not run the X poll.
 Its request handling remains in X-specific `bin/` scripts and the `fmx-respond` skill, while the watcher owns authenticated dispatch from the generated local identity shim.
@@ -454,7 +455,7 @@ An absent or malformed `FMS_CAPTAIN_USER`, or a `FMS_CHANNEL` that is not a Slac
 The locked session-start bootstrap step turns those keys into local generated state.
 It writes `state/slack-watch.check.sh`, an ordinary single-link mode-`0700` byte-static shim that execs `bin/fm-slack-poll.sh` for this home, and binds it with `bin/fm-check-register.sh`, which records `state/slack-watch.check-trust`.
 The watcher then runs only a hash-validated private snapshot of those exact bytes, through the same registered custom-check path any other intentional check uses; an unbound shim is reported as a rejected unauthenticated check instead of being executed, so bootstrap removes a shim it cannot bind rather than leaving it armed.
-Bootstrap also arms `config/x-mode.env`, the shared 30-second watcher cadence whose contract the X mode section above owns; both relays need the same fast cycle, so it is armed when either is on and removed only when neither is.
+Bootstrap also arms `config/x-mode.env`, the shared 30-second watcher cadence whose contract the [X mode section above](#x-mode-env) owns; both relays need the same fast cycle, so neither relay's opt-out slows the other one down.
 When the keys are removed or empty, the next locked bootstrap step removes the shim and its binding.
 The relay's own bookkeeping under `state/slack-relay/` and any stored messages are deliberately left in place, so re-opting in resumes from where the relay stopped rather than replaying the channel.
 Steady-state off is silent and writes nothing.
@@ -600,8 +601,8 @@ FMS_CAPTAIN_USER=       # Slack user id of the captain; the only author the rela
 FMS_API_URL=https://slack.com/api   # optional Slack Web API override, mainly for local testing
 FMS_ENV_FILE=           # optional alternate .env file for direct Slack client invocations; bootstrap still checks $FM_HOME/.env
 FMS_DRY_RUN=            # truthy previews Slack replies to state/slack-outbox/ without posting or requiring a token
-FMS_HISTORY_LIMIT=200   # messages requested per conversations.history page; clamped to 1-1000
-FMS_HISTORY_MAX_PAGES=5 # history pages one poll may walk backwards; clamped to 1-20
+FMS_HISTORY_LIMIT=200   # messages requested per conversations.history page; values below 1 reset to 200, values above 1000 clamp to 1000
+FMS_HISTORY_MAX_PAGES=5 # history pages one poll may walk backwards; values below 1 reset to 5, values above 20 clamp to 20
 FMS_FETCH_BUDGET=20     # seconds one history poll may spend walking back through unread pages; values below 5 reset to 20, values above 20 clamp to 20
 FMS_REPLY_MAX_CHARS=3800   # Slack reply per-message split budget; values below 50 clamp to 50, values above 4000 reset to 3800
 FMS_THREAD_MAX=10       # maximum messages in one auto-split in-thread reply

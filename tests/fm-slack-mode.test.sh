@@ -137,6 +137,19 @@ history_body() {  # <message-json>...
   printf '%s]}' "$out"
 }
 
+history_page() {  # <has_more> <message-json>...
+  local more=$1 first=1 out
+  shift
+  out="{\"ok\":true,\"has_more\":$more,\"messages\":["
+  while [ "$#" -gt 0 ]; do
+    [ "$first" -eq 1 ] || out="$out,"
+    out="$out$1"
+    first=0
+    shift
+  done
+  printf '%s]}' "$out"
+}
+
 run_poll() {  # <home> <fakebin> [env assignments...]
   local home=$1 fakebin=$2
   shift 2
@@ -447,6 +460,81 @@ test_several_new_messages_wake_once_naming_the_oldest() {
   pass "several new messages produce one bounded wake line and one entry each"
 }
 
+# Slack answers newest-first, so more unread history than one page has to be
+# walked BACKWARDS with `latest` set to the oldest timestamp already seen.
+test_poll_walks_extra_pages_backwards() {
+  local home fakebin out log latest_calls
+  home=$(make_home pages)
+  fakebin=$(make_fake_curl "$home")
+  seed_cursor "$home" "$fakebin" 1700000000.000000
+
+  log="$home/pages-curl.log"
+  out=$(FAKE_HISTORY_SEQ_FILE="$home/pages.seq" \
+    FAKE_HISTORY_BODY_1=$(history_page true \
+      "$(captain_message 1700000033.003300 'newest')" \
+      "$(captain_message 1700000032.003200 'middle')") \
+    FAKE_HISTORY_BODY_2=$(history_page false \
+      "$(captain_message 1700000031.003100 'oldest')") \
+    FAKE_CURL_LOG="$log" \
+    run_poll "$home" "$fakebin" FMS_HISTORY_LIMIT=2)
+  [ "$out" = "slack-message 1700000031.003100 +2 more" ] \
+    || fail "a multi-page walk must deliver every message in one wake (got: $out)"
+  [ "$(find "$home/state/slack-inbox" -name '*.json' | wc -l | tr -d ' ')" = 3 ] \
+    || fail "every message behind the page boundary must be stored"
+
+  # The second request must carry the first page's oldest ts as `latest`;
+  # without it the walk would re-request the same newest page forever.
+  latest_calls=$(grep -c 'latest=1700000032.003200' "$log" || true)
+  [ "$latest_calls" -ge 1 ] \
+    || fail "the older page must be requested with latest=<oldest seen>"
+  pass "history wider than one page is walked backwards with latest"
+}
+
+# The page budget bounds the walk so the poll can never outrun the watcher's
+# check timeout. What it cannot reach must be reported, not silently dropped.
+test_poll_reports_a_skipped_tail_once() {
+  local home fakebin out
+  home=$(make_home truncated)
+  fakebin=$(make_fake_curl "$home")
+  seed_cursor "$home" "$fakebin" 1700000000.000000
+
+  out=$(FAKE_HISTORY_BODY=$(history_page true \
+      "$(captain_message 1700000042.004200 'newest')" \
+      "$(captain_message 1700000041.004100 'next newest')") \
+    run_poll "$home" "$fakebin" FMS_HISTORY_LIMIT=2 FMS_HISTORY_MAX_PAGES=1)
+  case "$out" in
+    *"slack-mode-error more unread Slack history than one poll can fetch"*) ;;
+    *) fail "an exhausted page budget must report the skipped tail (got: $out)" ;;
+  esac
+  case "$out" in
+    *"slack-message 1700000041.004100 +1 more"*) ;;
+    *) fail "the newest messages must still be delivered when truncated (got: $out)" ;;
+  esac
+  assert_present "$home/state/slack-inbox/1700000042.004200.json" \
+    "the newest message must be stored even on a truncated walk"
+
+  # Same condition on the next cycle: the diagnostic is deduplicated like every
+  # other relay error, so a captain far behind is not warned every 30 seconds.
+  out=$(FAKE_HISTORY_BODY=$(history_page true \
+      "$(captain_message 1700000044.004400 'newer still')") \
+    run_poll "$home" "$fakebin" FMS_HISTORY_LIMIT=2 FMS_HISTORY_MAX_PAGES=1)
+  case "$out" in
+    *slack-mode-error*) fail "a repeated truncation must not re-warn (got: $out)" ;;
+  esac
+  [ "$out" = "slack-message 1700000044.004400" ] \
+    || fail "delivery must continue while the walk stays truncated (got: $out)"
+
+  # Caught up: the marker clears, so the next genuine truncation warns again.
+  out=$(FAKE_HISTORY_BODY=$(history_page false \
+      "$(captain_message 1700000045.004500 'caught up')") \
+    run_poll "$home" "$fakebin")
+  [ "$out" = "slack-message 1700000045.004500" ] \
+    || fail "a complete walk must deliver without a warning (got: $out)"
+  assert_absent "$home/state/slack-relay/slack-poll.truncated" \
+    "catching up must clear the truncation marker"
+  pass "an exhausted page budget reports the skipped tail once and still delivers"
+}
+
 test_ingest_is_transport_independent() {
   local home doc out
   # The seam contract: anything that can produce {"messages":[...]} gets the
@@ -718,6 +806,8 @@ test_relay_works_on_a_conventional_state_directory
 test_persistent_ingest_failure_reports_once
 test_cursor_survives_restart_without_replay
 test_several_new_messages_wake_once_naming_the_oldest
+test_poll_walks_extra_pages_backwards
+test_poll_reports_a_skipped_tail_once
 test_ingest_is_transport_independent
 test_reply_dry_run_needs_no_token_or_network
 test_reply_posts_in_thread
