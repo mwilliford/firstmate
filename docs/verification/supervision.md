@@ -211,6 +211,24 @@ Observed output:
 fm-claude-stop-autoarm: ok
 ```
 
+### Relay supervision need
+
+The direct Slack relay's poll rides the watcher's check sweep, so an armed relay must count as supervision need even with no task in flight.
+That signal was reviewed across every supported primary harness and runtime backend on 2026-08-05.
+
+It is not a harness-dependent check: the verdict is a file-presence test on `state/x-watch.check.sh` and `state/slack-watch.check.sh` inside `bin/fm-supervision-lib.sh`, with no vendor process name, rendered output, banner, or keybind involved.
+All five primary harnesses reach it through the same `fm_supervision_status`, so Claude's Stop-owned path, Codex's blocking `Stop` hook, OpenCode's `session.idle` callback, Pi's `agent_settled` callback, and Grok's adaptive `Stop` observe one identical verdict.
+Runtime backends are not applicable after inspection: the poll runs inside the watcher process through the registered custom-check path, never in an agent pane, so no backend spawn, liveness, or composer surface is involved.
+The 30-second cadence is carried by the pre-existing `config/x-mode.env` path, which every harness supervision snippet and `bin/fm-arm-command-policy.mjs` already accept unchanged.
+
+```sh
+tests/fm-slack-mode.test.sh
+tests/fm-turnend-guard.test.sh
+tests/fm-guard-stale-banner.test.sh
+```
+
+Observed result: all three suites pass, including `a Slack-steered home with no fleet work still requires a live supervision cycle`, which arms the relay, removes any X-mode poll, and asserts `FM_SUP_NEEDED` is true.
+
 ## Watcher continuity
 
 The cross-harness evidence combines the 2026-07-17 live pass with Claude's replacement Stop-owned path revalidated on 2026-07-24, all against isolated project and home state.

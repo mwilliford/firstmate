@@ -419,6 +419,75 @@ The session-start digest separately prints an "Public commitments awaiting deliv
 `FM_PF_RETRY_BACKOFF_SECS` (default 900) sets the next-attempt time recorded with a retryable delivery error.
 See [verification/public-followup.md](verification/public-followup.md) for the current maintainer evidence behind the restart end-to-end and the relay-disabled zero-overhead guarantee.
 
+## Slack relay (.env)
+
+The Slack relay lets the captain steer a firstmate instance from Slack while away from the terminal.
+It is a DIRECT client: it calls the Slack Web API from this home against a Slack app the captain owns, polling one private channel.
+There is no external relay, no Socket Mode, no inbound webhook, and no public endpoint, so the captain's fleet traffic never transits a third-party service.
+It is independent of X mode and is deliberately not a platform of that relay: the two share no credential, no request path, and no wire protocol.
+
+It is off unless the firstmate home's gitignored `.env` contains a non-empty `FMS_BOT_TOKEN` *and* a non-empty `FMS_CHANNEL`.
+With either absent nothing is generated, nothing polls, no bootstrap line appears, and behavior is unchanged.
+Those two keys together are opt-in consent for autonomous replies and normal reversible lifecycle actions from the captain's Slack messages.
+Merging a PR, tearing down unlanded work, and anything destructive, irreversible, or security-sensitive still require confirmation through a trusted channel; the `fms-respond` skill owns that boundary and the message-handling procedure.
+`FMS_API_URL` is optional and defaults to `https://slack.com/api`.
+For direct client invocations, environment values override `.env`, and `FMS_ENV_FILE` can point them at another `.env`-style file; bootstrap activation still keys off `$FM_HOME/.env` so watcher artifacts remain explicit local opt-in state.
+Unlike the X-mode reader, an unquoted Slack value ends at a whitespace-preceded `#`, so an annotated `.env` line reads the way a shell would read it; quote a value that must contain a literal `#`.
+
+### Setup
+
+The captain creates a Slack app in their own workspace, adds the bot to the private steering channel, and installs it with `groups:history` (private-channel history) and `chat:write`.
+`channels:history` is the equivalent scope for a public channel; the relay reads whichever the channel requires through the same `conversations.history` call.
+The relay never lists conversations, so `channels:read` is not needed.
+`FMS_CAPTAIN_USER` is resolved once at setup, from the captain's Slack profile ("Copy member ID") or from `users.lookupByEmail`, and written into `.env`.
+It is security-critical rather than cosmetic: without it the relay refuses to deliver anything at all.
+
+### Identity gate
+
+Only messages authored by the exact user id in `FMS_CAPTAIN_USER` are eligible.
+Channel membership is not identity: a message from any other member, from a bot, or from an app is ignored, never stored, and never wakes firstmate.
+The gate requires an exact `user` match and refuses any message carrying a `bot_id`, an `app_id`, or a subtype, so firstmate's own replies and every automation in the channel are excluded by construction.
+An absent or malformed `FMS_CAPTAIN_USER`, or a `FMS_CHANNEL` that is not a Slack conversation id, refuses the whole poll with one deduplicated diagnostic rather than relaxing the gate.
+
+### Generated state and dispatch
+
+The locked session-start bootstrap step turns those keys into local generated state.
+It writes `state/slack-watch.check.sh`, an ordinary single-link mode-`0700` byte-static shim that execs `bin/fm-slack-poll.sh` for this home, and binds it with `bin/fm-check-register.sh`, which records `state/slack-watch.check-trust`.
+The watcher then runs only a hash-validated private snapshot of those exact bytes, through the same registered custom-check path any other intentional check uses; an unbound shim is reported as a rejected unauthenticated check instead of being executed, so bootstrap removes a shim it cannot bind rather than leaving it armed.
+Bootstrap also arms `config/x-mode.env`, the shared 30-second watcher cadence whose contract the X mode section above owns; both relays need the same fast cycle, so it is armed when either is on and removed only when neither is.
+When the keys are removed or empty, the next locked bootstrap step removes the shim and its binding.
+The delivery cursor and any stored messages are deliberately left in place, so re-opting in resumes from where the relay stopped rather than replaying the channel.
+Steady-state off is silent and writes nothing.
+A Slack-only home still needs the live supervision cycle, because the poll runs on the watcher's check sweep rather than on a process of its own.
+
+### Poll, delivery, and replies
+
+`bin/fm-slack-poll.sh` calls `conversations.history` for `FMS_CHANNEL` with `Authorization: Bearer <FMS_BOT_TOKEN>`, sent from a private file so the token never appears in the process arguments.
+Slack answers an application-level failure with HTTP 200 and `ok:false`, so the response envelope is authoritative rather than the status code.
+`state/slack-cursor` records the newest timestamp already accounted for, which is what makes delivery exactly-once: a restart never replays the channel, and an ignored message still clears the cursor so it is not re-read forever.
+The first poll after activation adopts the channel's current position and delivers nothing, so opting in never replays existing history.
+Each new eligible message is stored at `state/slack-inbox/<ts>.json` and wakes firstmate once with `slack-message <ts>`, or `slack-message <ts> +<n> more` when several arrived in the same cycle; the wake stays one bounded line regardless of how many messages landed.
+`FMS_HISTORY_LIMIT`, `FMS_HISTORY_MAX_PAGES`, and `FMS_FETCH_BUDGET` bound how far one poll walks backwards through unread history, in messages, pages, and elapsed seconds; the time budget keeps the whole walk inside `FM_CHECK_TIMEOUT` so a check can never be killed mid-write and starve the supervision loop.
+When more history remains than those budgets allow, the newest messages are still delivered and the skipped tail is reported once rather than dropped silently.
+Auth, dependency, and configuration failures are reported once as `slack-mode-error ...` and stay quiet until the condition changes or clears.
+
+`bin/fm-slack-reply.sh` posts through `chat.postMessage` and always replies IN THREAD, using the originating message's `thread_ts` when the captain wrote inside an existing thread and its own timestamp otherwise, so the channel stays a readable list of asks.
+A reply longer than `FMS_REPLY_MAX_CHARS` is split into a numbered sequence of at most `FMS_THREAD_MAX` in-thread messages.
+Set `FMS_DRY_RUN` to preview a reply without posting: the would-be request is recorded to `state/slack-outbox/<ts>.json`, a `DRY RUN` summary goes to stderr, the originating timestamp is echoed, and the exit is 0.
+Truthy means anything except unset, empty, `0`, `false`, `no`, or `off`.
+That path needs `jq` to build the payload but neither a token nor the network, so every reply path is testable without a credential.
+
+Slack does not return thread replies in channel history, so the relay sees only messages posted to the channel itself.
+A captain message typed inside a thread does not reach firstmate; that is the same property that keeps firstmate's own in-thread replies from feeding back into the poll.
+
+### Transport seam
+
+Polling is v1.
+`bin/fm-slack-lib.sh` isolates fetching from everything downstream of it, behind a single JSON document `{"messages": [ <slack message object>, ... ]}` ordered oldest-first.
+`fms_transport_fetch` is the only function that knows how that document is obtained - HTTP short-poll, bearer auth, backward pagination, Slack's `ok`/`error` envelope - and `fms_ingest_document` is the only function that decides what it means: the identity gate, the inbox, the cursor advance, and the wake.
+A future Socket Mode websocket or Events API forwarder therefore has one obligation, to produce that document and call `fms_ingest_document`, and inherits the identity gate, the durable cursor, the once-per-message wake, and the reply path unchanged.
+Nothing below the seam reads the token, the API URL, or any other Slack HTTP detail.
+
 ## Process-to-event sources (state/procevent)
 
 A long-polling external process is registered as a *source* through its adapter, whose header and `--help` own the commands and flags.
@@ -503,7 +572,7 @@ FM_GUARD_CONTINUE_LINE='This is a supervision warning only; the guarded operatio
 FM_POLL=15              # seconds between watcher poll cycles
 FM_HEARTBEAT=600        # base seconds between heartbeat scans; no-change heartbeats are absorbed while idle
 FM_HEARTBEAT_MAX=7200   # heartbeat backoff cap
-FM_CHECK_INTERVAL=300   # seconds between slow checks (authenticated merge polls, custom checks, or X-mode dispatch)
+FM_CHECK_INTERVAL=300   # seconds between slow checks (authenticated merge polls, custom checks, or relay dispatch)
 FM_CHECK_TIMEOUT=30     # seconds allowed per slow check script
 FM_PROCEVENT_MAX_OUTPUT_BYTES=1048576   # bound on one captured process-to-event result
 FM_PROCEVENT_CLAIM_ROOT=                # machine-wide source claim root; default $XDG_STATE_HOME/firstmate/procevent-claims
@@ -522,6 +591,17 @@ FMX_X_THREAD_MAX=25     # maximum messages in one auto-split reply thread
 FMX_FOLLOWUP_MAX_AGE_SECS=604800   # local window for posting X-mode completion follow-ups (7 days)
 FMX_FOLLOWUP_MAX_COUNT=3   # local cap on X-mode completion follow-ups per linked mention
 FM_PF_RETRY_BACKOFF_SECS=900   # seconds before the next attempt after a retryable promised-public-reply delivery error
+FMS_BOT_TOKEN=          # Slack relay bot token; with FMS_CHANNEL it opts this home in and authorizes replies and reversible lifecycle actions
+FMS_CHANNEL=            # Slack conversation id of the captain's private steering channel; required alongside FMS_BOT_TOKEN
+FMS_CAPTAIN_USER=       # Slack user id of the captain; the only author the relay accepts, and required before any message is delivered
+FMS_API_URL=https://slack.com/api   # optional Slack Web API override, mainly for local testing
+FMS_ENV_FILE=           # optional alternate .env file for direct Slack client invocations; bootstrap still checks $FM_HOME/.env
+FMS_DRY_RUN=            # truthy previews Slack replies to state/slack-outbox/ without posting or requiring a token
+FMS_HISTORY_LIMIT=200   # messages requested per conversations.history page; clamped to 1-1000
+FMS_HISTORY_MAX_PAGES=5 # history pages one poll may walk backwards; clamped to 1-20
+FMS_FETCH_BUDGET=20     # seconds one history poll may spend walking back through unread pages; values below 5 reset to 20
+FMS_REPLY_MAX_CHARS=3800   # Slack reply per-message split budget; values below 50 clamp to 50, values above 4000 reset to 3800
+FMS_THREAD_MAX=10       # maximum messages in one auto-split in-thread reply
 FM_LOCK_STALE_AFTER=2   # seconds before dead-pid lock records can be reclaimed; mid-acquire locks keep at least 2s grace
 FM_GUARD_GRACE=300      # seconds before guard warnings, arm health checks, and the primary turn-end guard treat a watcher beacon as stale
 FM_CLAUDE_AUTOARM_ATTEMPTS=2   # bounded Stop-owned arm attempts per Claude auto-arm cycle; accepted values are 1, 2, or 3

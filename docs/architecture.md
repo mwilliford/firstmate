@@ -66,10 +66,10 @@ It suppresses failed-looking closes when the same identity-matched watcher is he
 [`watcher-continuity.md`](watcher-continuity.md) owns Claude's residual active-turn coverage and watcher-status command-gating boundary.
 The existing turn-end guard remains the final backstop for all five harness-engine protocols, with pi-signed sharing Pi's protocol and the `--claude` mode cooperating with the auto-arm claim.
 Its `--restart` mode signals only the watcher recorded in the current home's `state/.watch.lock`, so restarting one home cannot kill sibling secondmate watchers.
-A pull-based guard (`bin/fm-guard.sh`) warns through supervision tool output if the primary checkout is tangled, if work, process-event sources, or X-mode relay polling has an unhealthy model-aware supervision verdict, or if queued wakes are waiting to be drained.
+A pull-based guard (`bin/fm-guard.sh`) warns through supervision tool output if the primary checkout is tangled, if work, process-event sources, or relay polling has an unhealthy model-aware supervision verdict, or if queued wakes are waiting to be drained.
 The drain script calls that guard after emptying the queue, which avoids repeating the queued-wakes warning for records it just consumed while still warning on unhealthy supervision.
 It leads with a prominent bordered tangle banner, while `bin/fm-guard.sh` owns the watcher-down banner and reminder policy so repeated guarded commands stay noisy without reprinting the full banner in the same episode.
-On every verified primary harness, tracked hook integration gives the primary session a push-based backstop: when work, a process-event source, or X-mode relay polling needs supervision and no identity-matched watcher lock with a fresh beacon is live, direct Stop hooks block and passive turn-end hooks force one bounded follow-up.
+On every verified primary harness, tracked hook integration gives the primary session a push-based backstop: when work, a process-event source, or relay polling needs supervision and no identity-matched watcher lock with a fresh beacon is live, direct Stop hooks block and passive turn-end hooks force one bounded follow-up.
 The guard covers the main primary and genuinely marked secondmate homes, exempts child crewmate/scout worktrees, is loop-safe per harness, and is documented in [turnend-guard.md](turnend-guard.md).
 
 A presence-gated sub-supervisor (`bin/fm-supervise-daemon.sh`) extends this for walk-away supervision: the `/afk` skill starts it through the tracked foreground helper `bin/fm-afk-start.sh`, after which the watcher reverts to daemon-managed one-shot mode and the daemon self-handles routine wakes in bash.
@@ -269,6 +269,27 @@ Work routed to another home reports a *typed* terminal result through `bin/fm-pu
 Because a terminal event's id is derived from its identity tuple rather than generated, duplicate reports and restart replay converge without coordination.
 Reconciliation rides the existing relay poll and the session-start digest instead of a new watcher, daemon, or timer, and both are gated on the same `.env` activation contract so a home that never opted into the relay executes none of it.
 The [X mode configuration reference](configuration.md#promised-public-replies-statepublic-followup) owns the operator-facing contract, and the `fmx-respond` skill owns the procedure.
+
+## Optional Slack relay
+
+The Slack relay is opt-in inbound steering: the captain sends firstmate a message in a private Slack channel and gets an in-thread answer back.
+It is architecturally independent of X mode and shares none of its request path.
+Where X mode reaches a shared external relay that owns the public identity, the Slack relay is a direct client from this home to a Slack app the captain owns, so no third-party service carries fleet traffic and there is no inbound listener, webhook, or public endpoint to defend.
+A user enables it by putting `FMS_BOT_TOKEN`, `FMS_CHANNEL`, and `FMS_CAPTAIN_USER` in the firstmate home's gitignored `.env`; the [Slack relay configuration reference](configuration.md#slack-relay-env) owns the schema, generated state, and opt-out mechanics.
+
+Identity, not membership, is the trust boundary.
+The captain's Slack user id is resolved once at setup and matched exactly on every message, and any message carrying a `bot_id`, an `app_id`, or a subtype is refused, so other channel members, other apps, and firstmate's own replies can never become instructions.
+An absent or malformed captain id refuses the entire poll instead of relaxing the gate, which is the same fail-closed posture the rest of the relay uses for a malformed channel id or an unreadable Slack envelope.
+The relay's authority is exactly X mode's: reversible lifecycle work and replies, never a merge, a discard, or anything destructive, irreversible, or security-sensitive, and the `fms-respond` agent-only skill owns that boundary along with classification, replying, and linking spawned work back to its thread.
+
+Dispatch reuses existing mechanism rather than adding a control plane.
+Bootstrap generates `state/slack-watch.check.sh` and binds it with `bin/fm-check-register.sh`, so the watcher runs it through the same hash-validated registered custom-check path any other intentional check uses, and both relays share the one generated 30-second cadence artifact.
+Delivery is made exactly-once by a durable cursor in `state/slack-cursor` rather than by inbox bookkeeping, so a restart never replays the channel and an ignored message still clears.
+New messages are stored as `state/slack-inbox/<ts>.json` and produce one bounded wake line regardless of how many arrived.
+
+Fetching is deliberately isolated behind a seam so the transport can change without touching what the messages mean.
+`bin/fm-slack-lib.sh` splits `fms_transport_fetch`, the only function aware of Slack HTTP, from `fms_ingest_document`, which owns the identity gate, the inbox, the cursor advance, and the wake, with a single oldest-first `{"messages":[...]}` document between them.
+A future Socket Mode or Events API source therefore replaces one function and inherits the gate, the cursor, the wake, and the reply path unchanged.
 
 ## Project memory belongs to projects
 
