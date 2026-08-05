@@ -1,0 +1,116 @@
+# Harness launch-gate verification
+
+Audience: maintainer verification.
+
+This record supports the launch-gate handling in `bin/fm-spawn.sh`: the per-task data-directory pre-authorization written into a claude worktree, and the per-launch directory-trust override on a codex launch.
+It records which approval gate each harness's autonomy flag does and does not cover, because that is the fact the code depends on and the fact a vendor release can change.
+Refresh it by running `FM_LAUNCH_GATES_LIVE_E2E=1 bin/fm-test-run.sh tests/fm-launch-gates-live-e2e.test.sh` after a harness upgrade.
+Task chronology and incident transcripts stay in private reports or PR evidence.
+
+## The autonomy flags do not cover every gate
+
+Firstmate already launches each harness on its strongest autonomy flag, so a crewmate that stalls on a dialog is stalling on a gate that flag was never wired to.
+Verified 2026-08-05.
+
+| Harness | Version | Launch flag | Tool-approval gate | Workspace/directory trust | Out-of-worktree write | Hook trust |
+| --- | --- | --- | --- | --- | --- | --- |
+| claude | 2.1.222 | `--dangerously-skip-permissions` | covered | NOT covered | covered by the flag only | n/a |
+| codex | codex-cli 0.146.0 | `--dangerously-bypass-approvals-and-sandbox` | covered | NOT covered | covered | separate, content-keyed |
+| opencode, pi, pi-signed, grok, kimi | - | see `bin/fm-spawn.sh` `launch_template` | not re-verified | not re-verified | not re-verified | not re-verified |
+
+Only claude and codex were installed on the verification host, so the remaining adapters are recorded as not re-verified rather than as covered.
+The live guard names an absent harness explicitly and refuses to report a pass when no harness with a launch-gate artifact was exercised.
+
+## claude: writing this task's own report
+
+A scout's only deliverable is `data/<task-id>/report.md` in the firstmate home, outside its worktree.
+
+`--dangerously-skip-permissions` does suppress that write on 2.1.222, so the gate is not reproducible while bypass mode is in force.
+It is reproducible the moment bypass mode is not the effective mode, which is what firstmate must survive: the flag is a per-launch request, and an organization policy, a future release, or a mode change can leave it unavailable.
+The scoped authorization is therefore what carries the guarantee, and the check below measures it with the operator's user-level settings excluded so no broad user allow rule can mask the result.
+
+Verified 2026-08-05 against claude 2.1.222 (Claude Code), in a linked git worktree, writing into a task data directory in a different repository.
+
+Without firstmate's settings file:
+
+```sh
+claude --setting-sources project,local --permission-mode default \
+  -p "Use the Write tool to create <home>/data/task-abc/report.md containing the single line hello. Then stop." \
+  --output-format json
+```
+
+```json
+"permission_denials": [{"tool_name": "Write", "tool_input": {"file_path": "<home>/data/task-abc/report.md", "content": "hello"}}]
+```
+
+The file was not created.
+
+With the settings file `bin/fm-spawn.sh` writes to `<worktree>/.claude/settings.local.json`:
+
+```json
+{"permissions":{"allow":["Read(//<home>/data/task-abc/**)","Edit(//<home>/data/task-abc/**)","Write(//<home>/data/task-abc/**)"],"additionalDirectories":["<home>/data/task-abc"]}}
+```
+
+the same command plus a follow-up edit reported `"permission_denials": []` and left the file containing `goodbye`.
+The follow-up edit matters on its own: answering the interactive dialog with *allow all edits in this directory for this session* did not cover the next write to the same file, so a long report stalled repeatedly.
+
+Two properties of the syntax are load-bearing.
+An absolute path in a permission rule takes the double-slash form, so `/x/y` is written `//x/y`.
+`additionalDirectories` moves the workspace boundary and the `allow` rules answer the permission gate; the allow rules alone were sufficient for the write on this version, and both are kept because they close different gates and name the same single directory.
+
+Scope, same version and fixture: a write to the sibling `<home>/data/other-task/` was refused with `"permission_denials": ["Write"]` and created nothing.
+The grant reaches this task's directory and no other part of `data/`, no backlog, and no `state/`.
+
+## claude: workspace trust
+
+`Quick safety check: Is this a project you created or one you trust?` fires on first launch into a worktree and is NOT suppressed by `--dangerously-skip-permissions`, which is the direct evidence that folder trust is a separate gate from tool approval.
+Verified 2026-08-05 against claude 2.1.222 in three separate fresh fixtures.
+
+**Firstmate does not close this gate, by design.**
+The decision is stored only in the operator's own `~/.claude.json` under `projects.<path>.hasTrustDialogAccepted`.
+`claude --help` on 2.1.222 exposes no trust flag, and the binary carries no trust-related environment override (`strings` over the 2.1.222 binary returns `hasTrustDialogAccepted` and no `CLAUDE_CODE_*TRUST*` name).
+Writing that file is out of bounds: firstmate's launch-gate handling stays inside the spawn path and the worktree it creates.
+
+The cost is bounded, because the gate is **per repository, not per worktree**.
+The recorded key resolves to the git common root: accepting the dialog from a linked worktree at `<repo>/wt` recorded `projects["<repo>/main"]`, and a second, never-before-launched worktree of the same repository then started with no dialog at all.
+So this costs at most one dialog the first time firstmate works in a repository, not one per scout.
+
+## codex: directory trust
+
+`Do you trust the contents of this directory? ... Trusting the directory allows project-local config, hooks, and exec policies to load.` fires on a repository root codex has not seen and is NOT suppressed by `--dangerously-bypass-approvals-and-sandbox`.
+Verified 2026-08-05 against codex-cli 0.146.0.
+
+Firstmate closes this one, because codex accepts a per-launch config override and the key is a plain config value:
+
+```sh
+codex --dangerously-bypass-approvals-and-sandbox \
+  -c 'projects={"<repo-root>"={trust_level="trusted"}}' '<prompt>'
+```
+
+The dotted form `-c 'projects."<path>".trust_level="trusted"'` does **not** work - a path is not a dotted key path - and the launch still stopped on the dialog.
+The whole-table form above launched straight into the session with no dialog.
+Codex resolves trust to the repository root, not the working directory (`Note: You're in a subdirectory of a Git project. Trusting will apply to the repository root: <root>`), so `codex_trust_flag` reads the root from git's own worktree list rather than passing the task worktree.
+
+The override is session-scoped: after a launch carrying it, `~/.codex/config.toml` contained no entry for the scratch repository.
+Its grant is also strictly narrower than what the launch already carries, since the same command runs unsandboxed with all approvals bypassed in that repository.
+
+## codex: hook trust
+
+`Hooks need review - N hooks are new or changed` is a separate gate again, and it is **not per worktree**.
+Verified 2026-08-05 against codex-cli 0.146.0: with the operator's three `SessionStart` helper hooks already accepted, a launch into a brand-new worktree of a brand-new repository ran all three hooks with no review dialog.
+
+The trust is keyed by hook file, event, and index with a content hash, globally, in `~/.codex/config.toml`:
+
+```toml
+[hooks.state."<home>/.codex/hooks.json:session_start:0:0"]
+trusted_hash = "sha256:..."
+```
+
+So the review is re-asked when hook content changes, once, not on every spawn.
+Firstmate installs nothing for this gate.
+`--dangerously-bypass-hook-trust` exists and would suppress it, but it would also silently run any hook added later, so it is deliberately not used; `tests/fm-spawn-launch-gates.test.sh` asserts it stays off the launch.
+
+## What the tests hold
+
+- `tests/fm-spawn-launch-gates.test.sh` pins what firstmate produces - the authorized paths, their scope, convergence on respawn, and the codex trust key - with real processes and no harness, so CI enforces it everywhere.
+- `tests/fm-launch-gates-live-e2e.test.sh` is the opt-in guard that proves the produced artifacts still suppress the real dialogs. Each probe runs its negative control first and fails naming the harness and version, so a probe that has stopped testing anything cannot pass.

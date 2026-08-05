@@ -182,6 +182,8 @@ The shared symptom is a healthy-looking pane with no work in progress, so each a
 First launch in a fresh worktree, or first ever on a machine, may show a trust or bypass-permissions confirmation.
 After every spawn, peek the pane within about 20 seconds.
 If such a dialog is showing, accept it from an active firstmate session using `FM_HOME=<this-firstmate-home> bin/fm-send.sh <window> --key Enter`, or the choice the dialog requires, unless `FM_HOME` is already set to the active firstmate home; verify the brief started processing.
+Workspace trust is stored per repository root, not per worktree, and only in the captain's own claude config, which firstmate does not write; accepting it once for a repository covers every later worktree of that repository.
+Writing this task's own `data/<task-id>/` needs no dialog either way: `fm-spawn` pre-authorizes exactly that directory in the worktree settings file, so a prompt to write a scout report is a signal that authorization stopped working (`docs/verification/harness-launch-gates.md`).
 
 Claude renders a predicted-next-prompt suggestion as dim/faint text inside an otherwise-empty composer after a turn completes.
 A plain `tmux capture-pane` cannot tell that ghost text apart from typed text.
@@ -216,8 +218,9 @@ An explicit `session:window` target has no meta, so its harness is unknown and t
 This is why the validation trigger (`$no-mistakes`) to a codex crew now lands on the first Enter instead of biting the popup.
 
 Directory trust dialog on first run per repo root: "Do you trust the contents of this directory?"
-Accept with Enter.
-The decision persists for the repo, so later worktrees of the same project skip it.
+`fm-spawn` closes this one itself with a session-scoped per-launch trust override for exactly the repository being worked in, so a firstmate-launched codex should not show it; seeing it is a signal the override stopped working, not a dialog to accept and forget.
+Accept with Enter to unblock the crewmate, then refresh `docs/verification/harness-launch-gates.md`.
+Hook review ("Hooks need review") is a separate, content-keyed gate that firstmate deliberately does not bypass; accept it once from the captain's own session.
 
 Resume after exit with `codex resume <session-id>`.
 The session id is printed on quit.

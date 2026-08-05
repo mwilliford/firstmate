@@ -128,6 +128,14 @@
 #     __PITURNEND__ absolute path to .pi/extensions/fm-primary-turnend-guard.ts in a pi secondmate home
 #     __PIWATCH__   absolute path to .pi/extensions/fm-primary-pi-watch.ts in a pi secondmate home
 #     __OPINPUT__   absolute path to the canonical operational-input encoder
+#     __CODEXTRUST__ session-scoped codex directory-trust override for the one
+#                  repository root this spawn works in, or empty (codex_trust_flag)
+# Launch-time approval gates that the per-harness autonomy flags do NOT cover are
+# closed here rather than by the agent answering a dialog: claude gets this task's
+# own data/<task-id>/ pre-authorized in the worktree settings file, and codex gets
+# the directory-trust override above. Neither writes to the captain's own trust
+# stores. docs/verification/harness-launch-gates.md records which gate each flag
+# does and does not cover, per harness and version.
 # Verified per-harness turn-end hooks are installed automatically where enabled; some live outside the worktree.
 # Kimi uses one surgically installed Firstmate region in $HOME/.kimi-code/config.toml,
 # a firstmate-owned global hook and registry, and a gitignored per-task pointer.
@@ -821,11 +829,18 @@ launch_template() {
     # var is the correct control. The dim-aware composer reader in fm-tmux-lib.sh is
     # the defense-in-depth backstop for any pane this flag cannot reach.
     claude) printf '%s' 'CLAUDE_CODE_ENABLE_PROMPT_SUGGESTION=false claude --dangerously-skip-permissions __MODELFLAG____EFFORTFLAG__"$(__OPINPUT__ encode launch-brief < __BRIEF__)"' ;;
+    # __CODEXTRUST__ carries a per-launch directory-trust override for exactly the
+    # repository this spawn works in. codex asks "Do you trust the contents of this
+    # directory?" for a repository root it has not seen, and
+    # --dangerously-bypass-approvals-and-sandbox does NOT cover that gate
+    # (docs/verification/harness-launch-gates.md), so an unattended crewmate would
+    # sit on the dialog. The override is session-scoped: it writes nothing into the
+    # captain's ~/.codex/config.toml.
     codex)
       if [ "$kind" = secondmate ]; then
-        printf '%s' 'codex __MODELFLAG____EFFORTFLAG__--dangerously-bypass-approvals-and-sandbox "$(__OPINPUT__ encode launch-brief < __BRIEF__)"'
+        printf '%s' 'codex __CODEXTRUST____MODELFLAG____EFFORTFLAG__--dangerously-bypass-approvals-and-sandbox "$(__OPINPUT__ encode launch-brief < __BRIEF__)"'
       else
-        printf '%s' 'codex __MODELFLAG____EFFORTFLAG__--dangerously-bypass-approvals-and-sandbox -c "notify=[\"bash\",\"-c\",\"touch __TURNEND__\"]" "$(__OPINPUT__ encode launch-brief < __BRIEF__)"'
+        printf '%s' 'codex __CODEXTRUST____MODELFLAG____EFFORTFLAG__--dangerously-bypass-approvals-and-sandbox -c "notify=[\"bash\",\"-c\",\"touch __TURNEND__\"]" "$(__OPINPUT__ encode launch-brief < __BRIEF__)"'
       fi
       ;;
     opencode) printf '%s' 'OPENCODE_CONFIG_CONTENT='\''{"permission":{"*":"allow"}}'\'' opencode __MODELFLAG__--prompt "$(__OPINPUT__ encode launch-brief < __BRIEF__)"' ;;
@@ -1023,6 +1038,22 @@ esac
 
 json_escape() {
   printf '%s' "$1" | sed 's/\\/\\\\/g; s/"/\\"/g'
+}
+
+# Per-launch codex directory-trust override for exactly one repository root.
+# codex trusts by REPOSITORY ROOT rather than by working directory, so the root
+# comes from git's own worktree list (its first entry is the main worktree) and is
+# never guessed from the task worktree path. Prints nothing when the root cannot be
+# resolved or cannot be expressed as a TOML basic string; that leaves the launch
+# exactly as it is today rather than shipping config codex would reject.
+codex_trust_flag() {  # <worktree>
+  local wt=$1 root
+  root=$(git -C "$wt" worktree list --porcelain 2>/dev/null \
+    | awk '/^worktree /{print substr($0, 10); exit}') || return 0
+  [ -n "$root" ] || return 0
+  root=$(cd "$root" 2>/dev/null && pwd -P) || return 0
+  case "$root" in *'"'*|*\\*) return 0 ;; esac
+  printf -- '-c %s ' "$(shell_quote "projects={\"$root\"={trust_level=\"trusted\"}}")"
 }
 
 resolved_existing_dir() {
@@ -1818,8 +1849,20 @@ if [ "$KIND" != secondmate ]; then
       j_stop=$(json_escape "touch $(shell_quote "$TURNEND"); $busy_cmd_prefix idle $busy_suffix --event stop 2>/dev/null || true")
       j_stopfail=$(json_escape "$busy_cmd_prefix idle $busy_suffix --event stop-failure 2>/dev/null || true")
       j_sessionend=$(json_escape "$busy_cmd_prefix idle $busy_suffix --event session-end 2>/dev/null || true")
+      # This task's own data directory is pre-authorized in the same file. The
+      # deliverable a scout must write - data/<task-id>/report.md - lives outside
+      # the worktree, so claude gates it on the workspace boundary and on an
+      # Edit/Write permission rule, and neither gate is covered by
+      # --dangerously-skip-permissions on every version or configuration
+      # (docs/verification/harness-launch-gates.md). additionalDirectories moves
+      # the boundary and the allow rules answer the permission gate; both name
+      # BRIEF_DIR_REAL and nothing else, so no other task's material, no other
+      # part of data/, and no fleet state under state/ is reachable through them.
+      # Absolute permission-rule paths take claude's double-slash form.
+      j_taskdir=$(json_escape "$BRIEF_DIR_REAL")
+      j_taskglob=$(json_escape "//${BRIEF_DIR_REAL#/}/**")
       cat > "$WT/.claude/settings.local.json" <<EOF
-{"hooks":{"UserPromptSubmit":[{"hooks":[{"type":"command","command":"$j_submit"}]}],"Stop":[{"hooks":[{"type":"command","command":"$j_stop"}]}],"StopFailure":[{"hooks":[{"type":"command","command":"$j_stopfail"}]}],"SessionEnd":[{"hooks":[{"type":"command","command":"$j_sessionend"}]}]}}
+{"permissions":{"allow":["Read($j_taskglob)","Edit($j_taskglob)","Write($j_taskglob)"],"additionalDirectories":["$j_taskdir"]},"hooks":{"UserPromptSubmit":[{"hooks":[{"type":"command","command":"$j_submit"}]}],"Stop":[{"hooks":[{"type":"command","command":"$j_stop"}]}],"StopFailure":[{"hooks":[{"type":"command","command":"$j_stopfail"}]}],"SessionEnd":[{"hooks":[{"type":"command","command":"$j_sessionend"}]}]}}
 EOF
       exclude_path '.claude/settings.local.json'
       ;;
@@ -2084,6 +2127,9 @@ sq_piwatch=$(shell_quote "$PROJ_ABS/.pi/extensions/fm-primary-pi-watch.ts")
 sq_opinput=$(shell_quote "$FM_ROOT/bin/fm-operational-input.sh")
 MODELFLAG=$(model_flag_for_harness "$HARNESS" "$MODEL")
 EFFORTFLAG=$(effort_flag_for_harness "$HARNESS" "$EFFORT")
+CODEXTRUST=
+case "$HARNESS" in codex*) CODEXTRUST=$(codex_trust_flag "$WT") ;; esac
+LAUNCH=${LAUNCH//__CODEXTRUST__/$CODEXTRUST}
 LAUNCH=${LAUNCH//__MODELFLAG__/$MODELFLAG}
 LAUNCH=${LAUNCH//__EFFORTFLAG__/$EFFORTFLAG}
 LAUNCH=${LAUNCH//__BRIEF__/$sq_brief}
