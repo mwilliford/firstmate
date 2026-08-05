@@ -469,7 +469,8 @@ The cursor and the relay's diagnostic dedupe markers live together in the relay-
 The first poll after activation adopts the channel's current position and delivers nothing, so opting in never replays existing history.
 Each new eligible message is stored at `state/slack-inbox/<ts>.json` and wakes firstmate once with `slack-message <ts>`, or `slack-message <ts> +<n> more` when several arrived in the same cycle; the wake stays one bounded line regardless of how many messages landed.
 `FMS_HISTORY_LIMIT`, `FMS_HISTORY_MAX_PAGES`, and `FMS_FETCH_BUDGET` bound how far one poll walks backwards through unread history, in messages, pages, and elapsed seconds; the time budget keeps the whole walk inside `FM_CHECK_TIMEOUT` so a check can never be killed mid-write and starve the supervision loop.
-`FMS_FETCH_BUDGET` is clamped to 5-25 seconds for that reason: a value above the watcher's 30s `FM_CHECK_TIMEOUT` would cause the exact mid-write kill the budget exists to prevent, so it is capped rather than honoured.
+`FMS_FETCH_BUDGET` is clamped to 5-20 seconds for that reason, and the walk reserves one page timeout for the request it is about to make rather than only checking the time already spent.
+Together those keep even a ceiling-value walk clear of the watcher's 30s `FM_CHECK_TIMEOUT`, with room left for the ingest pass that follows it, instead of finishing one page past the budget.
 When more history remains than those budgets allow, the newest messages are still delivered and the skipped tail is reported once rather than dropped silently.
 Auth, dependency, and configuration failures are reported once as `slack-mode-error ...` and stay quiet until the condition changes or clears.
 
@@ -601,7 +602,7 @@ FMS_ENV_FILE=           # optional alternate .env file for direct Slack client i
 FMS_DRY_RUN=            # truthy previews Slack replies to state/slack-outbox/ without posting or requiring a token
 FMS_HISTORY_LIMIT=200   # messages requested per conversations.history page; clamped to 1-1000
 FMS_HISTORY_MAX_PAGES=5 # history pages one poll may walk backwards; clamped to 1-20
-FMS_FETCH_BUDGET=20     # seconds one history poll may spend walking back through unread pages; values below 5 reset to 20, values above 25 clamp to 25
+FMS_FETCH_BUDGET=20     # seconds one history poll may spend walking back through unread pages; values below 5 reset to 20, values above 20 clamp to 20
 FMS_REPLY_MAX_CHARS=3800   # Slack reply per-message split budget; values below 50 clamp to 50, values above 4000 reset to 3800
 FMS_THREAD_MAX=10       # maximum messages in one auto-split in-thread reply
 FM_LOCK_STALE_AFTER=2   # seconds before dead-pid lock records can be reclaimed; mid-acquire locks keep at least 2s grace

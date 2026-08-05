@@ -170,15 +170,17 @@ fms_load_config() {
   [ "$raw" -le 20 ] 2>/dev/null || raw=20
   FMS_PAGES=$raw
 
-  # Elapsed seconds one backward history walk may spend. Clamped below the
+  # Elapsed seconds one backward history walk may spend. Clamped well below the
   # watcher's 30s FM_CHECK_TIMEOUT: a walk allowed to outrun that timeout is
   # killed mid-write and starves the supervision loop, which is the exact
   # failure this budget exists to prevent, so an over-large value is capped
-  # rather than honoured.
+  # rather than honoured. The ceiling has to leave room for the page request
+  # already in flight plus the jq accumulate and the ingest pass that follow the
+  # walk, which is why it is 20 rather than something closer to the timeout.
   if [ -n "${FMS_FETCH_BUDGET+x}" ]; then raw=${FMS_FETCH_BUDGET-}; else raw=$(fms_env_get FMS_FETCH_BUDGET "$env_file"); fi
   case "$raw" in ''|*[!0-9]*) raw=20 ;; esac
   [ "$raw" -ge 5 ] 2>/dev/null || raw=20
-  [ "$raw" -le 25 ] 2>/dev/null || raw=25
+  [ "$raw" -le 20 ] 2>/dev/null || raw=20
   FMS_BUDGET=$raw
 
   # Per-message reply budget and the cap on one auto-split in-thread reply.
@@ -339,8 +341,10 @@ fms_error_clear() {
 # down from the newest message, which is what lets the cursor advance safely.
 #
 # The whole walk stays inside the resolved FMS_BUDGET seconds (FMS_FETCH_BUDGET,
-# default 20, clamped by fms_load_config to 5-25 and so always under the
-# watcher's 30s FM_CHECK_TIMEOUT), because a check that outruns that timeout is
+# default 20, clamped by fms_load_config to 5-20), and the loop reserves one
+# page timeout for the request it is about to make, so the walk finishes inside
+# the budget rather than one page past it and leaves the ingest pass real room
+# under the watcher's 30s FM_CHECK_TIMEOUT. A check that outruns that timeout is
 # killed mid-write and starves the supervision loop. Stopping early is safe:
 # the newest messages are already collected, and the unwalked tail is reported as
 # truncated rather than silently dropped.
@@ -349,6 +353,7 @@ fms_transport_fetch() {
   local cursor=$1 out=$2
   local auth_header_file page_file url code ok error page_count latest
   local accum_file oldest_in_page has_more rc budget started
+  local page_timeout=5
 
   FMS_FETCH_ERROR=
   FMS_FETCH_TRUNCATED=
@@ -375,7 +380,11 @@ fms_transport_fetch() {
   budget=${FMS_BUDGET:-20}
   started=$SECONDS
   while [ "$page_count" -lt "$FMS_PAGES" ]; do
-    if [ "$page_count" -gt 0 ] && [ "$((SECONDS - started))" -ge "$budget" ]; then
+    # Reserve the page timeout for the request about to be made. Testing only
+    # the elapsed time would let a walk one second inside the budget start a
+    # full page and land past the budget, which is what the budget forbids.
+    if [ "$page_count" -gt 0 ] \
+      && [ "$((SECONDS - started + page_timeout))" -ge "$budget" ]; then
       FMS_FETCH_TRUNCATED=1
       break
     fi
@@ -384,9 +393,9 @@ fms_transport_fetch() {
     [ -z "$cursor" ] || url="$url&oldest=$cursor"
     [ -z "$latest" ] || url="$url&latest=$latest"
 
-    # -m 5 keeps one page well inside the watcher's per-check timeout even when
-    # the page budget is spent, so the supervision loop is never starved.
-    code=$(curl -m 5 -s -o "$page_file" -w '%{http_code}' \
+    # One shared page_timeout keeps this request bound and the loop guard's
+    # reservation above honest; they must never drift apart.
+    code=$(curl -m "$page_timeout" -s -o "$page_file" -w '%{http_code}' \
       -H "@$auth_header_file" \
       -H 'Accept: application/json' \
       "$url" 2>/dev/null) || { FMS_FETCH_ERROR="cannot reach Slack"; rc=1; break; }
