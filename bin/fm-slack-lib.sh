@@ -17,7 +17,8 @@
 # This file is sourced, never executed. It defines:
 #   fms_load_config              - resolve FMS_TOKEN, FMS_CHANNEL, FMS_CAPTAIN,
 #                                  FMS_API, FMS_DRY, FMS_LIMIT, FMS_PAGES,
-#                                  FMS_BUDGET, FMS_MAX, FMS_THREAD_MAX
+#                                  FMS_BUDGET, FMS_MAX, FMS_THREAD_MAX,
+#                                  FMS_THREAD_WATCH_SECS, FMS_THREAD_WATCH_MAX
 #                                  (env wins over .env)
 #   fms_active                   - 0 when this home has opted in
 #   fms_channel_id_valid <id>    - Slack conversation-id shape gate
@@ -27,8 +28,17 @@
 #   fms_cursor_read <state>      - read the durable delivery cursor
 #   fms_cursor_write <state> <ts>- advance the durable delivery cursor
 #   fms_ts_newer <a> <b>         - 0 when timestamp a is strictly newer than b
-#   fms_transport_fetch <cursor> <out-file>   - TRANSPORT SEAM (see below)
-#   fms_ingest_document <state> <doc-file>    - identity gate, inbox, cursor, wake
+#   fms_budget_start             - start this cycle's ONE shared fetch clock
+#   fms_budget_room <reserve>    - 0 while a <reserve>-second request still fits
+#   fms_wake_line <ts> <extra>   - the one owner of the wake line's format
+#   fms_thread_register <state> <thread-ts>   - watch a thread this relay replied in
+#   fms_thread_record_read <state> <thread-ts>- per-thread cursor and activity
+#   fms_thread_mark_polled <state> <thread-ts>- record a poll attempt (rotation)
+#   fms_thread_retire <state> <thread-ts>     - stop watching one thread
+#   fms_thread_list <state>      - prune, then list watched threads, fairest first
+#   fms_transport_fetch <cursor> <out-file>            - TRANSPORT SEAM (see below)
+#   fms_transport_fetch_thread <thread-ts> <cursor> <out-file>  - same seam, one thread
+#   fms_ingest_document <state> <doc-file> [thread-ts] - identity gate, inbox, cursor, wake
 #   fms_error_emit_once <state> <base> <msg>  - deduplicated diagnostic wake
 #   fms_error_clear <state> <base>            - clear a deduplicated diagnostic
 #   fms_poll_shim_content <home> <root>       - generated check-shim bytes
@@ -48,16 +58,36 @@
 #   {"messages": [ <slack message object>, ... ]}
 #
 # ordered oldest-first, exactly as Slack's conversations.history returns message
-# objects. fms_transport_fetch is the only function that knows how that document
-# is obtained (HTTP short-poll, bearer auth, backward pagination, Slack's
-# ok/error envelope). fms_ingest_document is the only function that decides what
-# a document MEANS: who is allowed to author a message, what gets stored, how the
-# cursor advances, and when firstmate wakes.
+# objects. fms_transport_fetch and fms_transport_fetch_thread are the only
+# functions that know how that document is obtained (HTTP short-poll, bearer
+# auth, backward pagination, Slack's ok/error envelope). fms_ingest_document is
+# the only function that decides what a document MEANS: who is allowed to author
+# a message, what gets stored, how the cursor advances, and when firstmate wakes.
 #
 # A replacement transport therefore has exactly one obligation: produce that
 # document and call fms_ingest_document with it. It inherits the identity gate,
 # the durable cursor, the once-per-message wake, and the reply path unchanged.
 # Nothing below the seam may read FMS_TOKEN, FMS_API, or any Slack HTTP detail.
+#
+# --- why threads are polled too ---------------------------------------------
+#
+# The relay replies IN THREAD so the channel stays a readable list of the
+# captain's asks. conversations.history does not return thread replies, so for
+# as long as the channel was the only thing polled, a captain answering where
+# the conversation actually is went unheard - an interaction that invited a
+# reply into a dead end.
+#
+# So the relay also polls conversations.replies for the threads it created. Each
+# watched thread carries its OWN durable cursor, because the channel cursor
+# cannot order a reply that never appears in channel history. Every thread
+# request draws on the SAME per-cycle fetch budget as the channel walk, so
+# reading threads can never push a check past FM_CHECK_TIMEOUT.
+#
+# Reading our own threads makes the relay's own replies genuinely reachable by
+# the poll for the first time, which would be a feedback loop. The identity gate
+# below is what forecloses it: a bot post carries a bot_id, an app_id, and a
+# bot_message subtype, and never the captain's own user id, so it is refused
+# four separate ways.
 
 # Reuses the private-artifact publication primitives and fmx_split_thread; see the
 # header above for why these are shared rather than duplicated.
@@ -80,6 +110,16 @@ FM_SLACK_INBOX_DIRNAME=slack-inbox
 FM_SLACK_OUTBOX_DIRNAME=slack-outbox
 FM_SLACK_RELAY_DIRNAME=slack-relay
 FM_SLACK_CURSOR_BASENAME=cursor
+# One record per watched thread, named by the thread's own root timestamp. It
+# nests inside the relay directory for the same 0700 reason, and the timestamp
+# shape gate that validates the name doubles as the path-safety gate.
+FM_SLACK_THREADS_DIRNAME=threads
+
+# Seconds one conversations.replies request may take. Deliberately shorter than
+# the channel walk's page timeout: the smallest resolved FMS_BUDGET is 5, and a
+# thread request that reserved a full 5 could never fit inside it, which would
+# silently turn thread polling off on a home that only tightened its budget.
+FM_SLACK_THREAD_PAGE_TIMEOUT=3
 
 # Read one KEY from a .env-style file the way a shell would read the same line:
 # last assignment wins, a leading "export " and surrounding whitespace are
@@ -195,6 +235,27 @@ fms_load_config() {
   case "$raw" in ''|*[!0-9]*) raw=10 ;; esac
   [ "$raw" -ge 1 ] 2>/dev/null || raw=10
   FMS_THREAD_MAX=$raw
+
+  # The rolling window that decides which threads are still worth polling. A
+  # thread is watched while it has been active - replied in, or read from -
+  # within this many seconds, and is dropped from the watch set afterwards.
+  # A day is long enough that a captain who answers a morning thread after lunch
+  # is still heard, and short enough that a home's watch set stays small.
+  if [ -n "${FMS_THREAD_WATCH_SECS+x}" ]; then raw=${FMS_THREAD_WATCH_SECS-}; else raw=$(fms_env_get FMS_THREAD_WATCH_SECS "$env_file"); fi
+  case "$raw" in ''|*[!0-9]*) raw=86400 ;; esac
+  [ "$raw" -ge 300 ] 2>/dev/null || raw=86400
+  [ "$raw" -le 604800 ] 2>/dev/null || raw=604800
+  FMS_THREAD_WATCH_SECS=$raw
+
+  # A ceiling on the watch set, so a pathological home cannot accumulate an
+  # unbounded number of polled threads inside one window. Reaching it retires
+  # the least recently active threads. It also bounds the request rate this
+  # relay can put on conversations.replies, which raising it gives away.
+  if [ -n "${FMS_THREAD_WATCH_MAX+x}" ]; then raw=${FMS_THREAD_WATCH_MAX-}; else raw=$(fms_env_get FMS_THREAD_WATCH_MAX "$env_file"); fi
+  case "$raw" in ''|*[!0-9]*) raw=20 ;; esac
+  [ "$raw" -ge 1 ] 2>/dev/null || raw=20
+  [ "$raw" -le 100 ] 2>/dev/null || raw=100
+  FMS_THREAD_WATCH_MAX=$raw
 }
 
 # 0 only when this home has opted in. Requires fms_load_config first.
@@ -263,6 +324,44 @@ fms_ts_newer() {
   [ "$((10#$a_frac))" -gt "$((10#$b_frac))" ]
 }
 
+# --- the one shared fetch budget --------------------------------------------
+#
+# One poll cycle now makes more than one request: the channel walk, then one per
+# watched thread. They share a SINGLE clock rather than each getting FMS_BUDGET
+# of their own, because the property being protected is the whole check's
+# elapsed time - a check that outruns the watcher's 30s FM_CHECK_TIMEOUT is
+# killed mid-write and starves the supervision loop.
+#
+# fms_budget_room reserves the time a request is about to spend rather than only
+# testing the time already spent, so a cycle one second inside the budget cannot
+# start a request that lands past it.
+#
+# $SECONDS is per-process and a poll is one process, so the clock cannot be
+# inherited stale; callers that make any request start it explicitly.
+fms_budget_start() {
+  FMS_BUDGET_STARTED=$SECONDS
+}
+
+fms_budget_room() {
+  local reserve=${1:-0}
+  [ -n "${FMS_BUDGET_STARTED:-}" ] || return 0
+  [ "$((SECONDS - FMS_BUDGET_STARTED + reserve))" -lt "${FMS_BUDGET:-20}" ]
+}
+
+# The single owner of the watcher wake line's format. The watcher forwards this
+# verbatim, and it stays ONE bounded line however many messages arrived, across
+# however many places they arrived from.
+#
+#   slack-message <ts>              one new message
+#   slack-message <ts> +<n> more    the oldest new message, with n others behind
+fms_wake_line() {
+  local ts=$1 extra=${2:-0} line
+  fms_ts_valid "$ts" || return 1
+  line="slack-message $ts"
+  [ "$extra" -le 0 ] 2>/dev/null || line="$line +$extra more"
+  printf '%s\n' "$line"
+}
+
 fms_auth_header_file() {
   local file
   case "${FMS_TOKEN:-}" in
@@ -294,6 +393,154 @@ fms_cursor_write() {
   fms_ts_valid "$ts" || return 1
   printf '%s\n' "$ts" \
     | fmx_private_artifact_publish_stdin "$state/$FM_SLACK_RELAY_DIRNAME" "$FM_SLACK_CURSOR_BASENAME" 600
+}
+
+# --- watched threads (state/slack-relay/threads/<thread-ts>) ----------------
+#
+# The relay watches exactly the threads it replied in, because those are the
+# threads the captain was invited to answer in. One record per thread, named by
+# the thread's root timestamp, holding three fields:
+#
+#   cursor=<ts>      the newest timestamp already accounted for IN THIS THREAD
+#   active=<epoch>   when this thread was last replied in or read from
+#   polled=<epoch>   when this thread was last attempted, for fair rotation
+#
+# The cursor is per thread and never shared with the channel cursor: a thread
+# reply never appears in channel history, so the channel cursor cannot order it.
+# It is the same exactly-once contract as the channel cursor, applied per thread
+# - a restart replays nothing, and a message at or below a thread's cursor is
+# never fetched, stored, or woken on again.
+#
+# `active` bounds the set: a thread outside FMS_THREAD_WATCH_SECS stops being
+# polled. `polled` orders it: the least recently polled thread goes first, so no
+# watched thread starves when the shared fetch budget can only reach some of
+# them in one cycle.
+#
+# A record that cannot be read as all three fields is retired rather than
+# re-seeded. Re-seeding a thread cursor would mean replaying that thread's
+# history, which is the one outcome the cursor exists to prevent; the next reply
+# posted into that thread registers it again from a safe position.
+
+fms_thread_dir() {
+  printf '%s' "$1/$FM_SLACK_RELAY_DIRNAME/$FM_SLACK_THREADS_DIRNAME"
+}
+
+# Read one thread's record into FMS_THREAD_CURSOR / FMS_THREAD_ACTIVE /
+# FMS_THREAD_POLLED. Returns 1 when the record is absent or unusable.
+# shellcheck disable=SC2034 # FMS_THREAD_ACTIVE/FMS_THREAD_POLLED are read by callers after this returns.
+fms_thread_record_read() {
+  local state=$1 ts=$2 file line key val
+  FMS_THREAD_CURSOR=
+  FMS_THREAD_ACTIVE=0
+  FMS_THREAD_POLLED=0
+  fms_ts_valid "$ts" || return 1
+  file="$(fms_thread_dir "$state")/$ts"
+  [ -f "$file" ] && [ ! -L "$file" ] || return 1
+  while IFS= read -r line; do
+    key=${line%%=*}
+    val=${line#*=}
+    case "$key" in
+      cursor) fms_ts_valid "$val" && FMS_THREAD_CURSOR=$val ;;
+      active) case "$val" in ''|*[!0-9]*) ;; *) FMS_THREAD_ACTIVE=$val ;; esac ;;
+      polled) case "$val" in ''|*[!0-9]*) ;; *) FMS_THREAD_POLLED=$val ;; esac ;;
+    esac
+  done < "$file"
+  [ -n "$FMS_THREAD_CURSOR" ]
+}
+
+fms_thread_write() {  # <state> <thread-ts> <cursor> <active> <polled>
+  local state=$1 ts=$2 cursor=$3 active=$4 polled=$5
+  fms_ts_valid "$ts" || return 1
+  fms_ts_valid "$cursor" || return 1
+  case "$active$polled" in ''|*[!0-9]*) return 1 ;; esac
+  printf 'cursor=%s\nactive=%s\npolled=%s\n' "$cursor" "$active" "$polled" \
+    | fmx_private_artifact_publish_stdin "$(fms_thread_dir "$state")" "$ts" 600
+}
+
+fms_thread_retire() {
+  local state=$1 ts=$2 dir
+  fms_ts_valid "$ts" || return 0
+  dir=$(fms_thread_dir "$state")
+  [ -d "$dir" ] || return 0
+  rm -f "$dir/$ts" 2>/dev/null || true
+}
+
+fms_thread_now() {
+  local now
+  now=$(date +%s 2>/dev/null) || return 1
+  case "$now" in ''|*[!0-9]*) return 1 ;; esac
+  printf '%s' "$now"
+}
+
+# Start watching a thread, or refresh an already-watched one. Called for every
+# reply this relay actually posts.
+#
+# Registration NEVER rewinds an existing cursor - that is what keeps a second
+# reply into a live thread from replaying everything the captain already said in
+# it. A newly watched thread starts at its own root, which the channel poll
+# already delivered, so it begins with nothing outstanding.
+fms_thread_register() {
+  local state=$1 ts=$2 now cursor polled
+  fms_ts_valid "$ts" || return 1
+  now=$(fms_thread_now) || return 1
+  if fms_thread_record_read "$state" "$ts"; then
+    cursor=$FMS_THREAD_CURSOR
+    polled=$FMS_THREAD_POLLED
+  else
+    cursor=$ts
+    polled=0
+  fi
+  fms_thread_write "$state" "$ts" "$cursor" "$now" "$polled"
+}
+
+# Record that this cycle is attempting the thread, BEFORE the request is made.
+# A thread whose fetch fails must still take its turn at the back of the queue,
+# or one unreachable thread would hold the front of the rotation forever.
+fms_thread_mark_polled() {
+  local state=$1 ts=$2 now
+  fms_thread_record_read "$state" "$ts" || return 1
+  now=$(fms_thread_now) || return 1
+  fms_thread_write "$state" "$ts" "$FMS_THREAD_CURSOR" "$FMS_THREAD_ACTIVE" "$now"
+}
+
+# Prune the watch set, then print the threads still worth polling, least
+# recently polled first. Both bounds are applied here, so no caller has to
+# remember them: records outside FMS_THREAD_WATCH_SECS and records beyond
+# FMS_THREAD_WATCH_MAX (least recently active first) are removed.
+fms_thread_list() {
+  local state=$1 dir now entry name rows='' ranked keep
+  dir=$(fms_thread_dir "$state")
+  [ -d "$dir" ] && [ ! -L "$dir" ] || return 0
+  now=$(fms_thread_now) || return 0
+  for entry in "$dir"/*; do
+    [ -e "$entry" ] || continue
+    name=${entry##*/}
+    if ! fms_ts_valid "$name" || ! fms_thread_record_read "$state" "$name"; then
+      rm -f "$entry" 2>/dev/null || true
+      continue
+    fi
+    if [ "$((now - FMS_THREAD_ACTIVE))" -gt "$FMS_THREAD_WATCH_SECS" ]; then
+      rm -f "$entry" 2>/dev/null || true
+      continue
+    fi
+    rows="$rows$FMS_THREAD_ACTIVE $FMS_THREAD_POLLED $name
+"
+  done
+  [ -n "$rows" ] || return 0
+  # Most recently active first, then newest thread, so which threads the ceiling
+  # retires is deterministic even when two were last active in the same second.
+  ranked=$(printf '%s' "$rows" | sort -rn -k1,1 -k3,3)
+  printf '%s\n' "$ranked" | tail -n +"$((FMS_THREAD_WATCH_MAX + 1))" \
+    | while read -r _ _ name; do
+        [ -n "$name" ] || continue
+        rm -f "$dir/$name" 2>/dev/null || true
+      done
+  keep=$(printf '%s\n' "$ranked" | head -n "$FMS_THREAD_WATCH_MAX")
+  [ -n "$keep" ] || return 0
+  printf '%s\n' "$keep" | sort -n -k2,2 -k3,3 | while read -r _ _ name; do
+    [ -n "$name" ] || continue
+    printf '%s\n' "$name"
+  done
 }
 
 # --- deduplicated diagnostics (state/slack-relay/<base>) --------------------
@@ -341,10 +588,11 @@ fms_error_clear() {
 # down from the newest message, which is what lets the cursor advance safely.
 #
 # The whole walk stays inside the resolved FMS_BUDGET seconds (FMS_FETCH_BUDGET,
-# default 20, clamped by fms_load_config to 5-20), and the loop reserves one
-# page timeout for the request it is about to make, so the walk finishes inside
-# the budget rather than one page past it and leaves the ingest pass real room
-# under the watcher's 30s FM_CHECK_TIMEOUT. A check that outruns that timeout is
+# default 20, clamped by fms_load_config to 5-20) - the ONE per-cycle clock it
+# shares with every watched-thread request - and the loop reserves one page
+# timeout for the request it is about to make, so the walk finishes inside the
+# budget rather than one page past it and leaves the ingest pass real room under
+# the watcher's 30s FM_CHECK_TIMEOUT. A check that outruns that timeout is
 # killed mid-write and starves the supervision loop. Stopping early is safe:
 # the newest messages are already collected, and the unwalked tail is reported as
 # truncated rather than silently dropped.
@@ -352,11 +600,14 @@ fms_error_clear() {
 fms_transport_fetch() {
   local cursor=$1 out=$2
   local auth_header_file page_file url code ok error page_count latest
-  local accum_file oldest_in_page has_more rc budget started
+  local accum_file oldest_in_page has_more rc
   local page_timeout=5
 
   FMS_FETCH_ERROR=
   FMS_FETCH_TRUNCATED=
+  # A caller that polls only the channel gets today's behavior; the poll starts
+  # the shared clock itself so threads draw on the same one.
+  [ -n "${FMS_BUDGET_STARTED:-}" ] || fms_budget_start
 
   command -v curl >/dev/null 2>&1 || { FMS_FETCH_ERROR="missing curl"; return 1; }
   command -v jq >/dev/null 2>&1 || { FMS_FETCH_ERROR="missing jq"; return 1; }
@@ -377,14 +628,11 @@ fms_transport_fetch() {
   page_count=0
   latest=
   rc=0
-  budget=${FMS_BUDGET:-20}
-  started=$SECONDS
   while [ "$page_count" -lt "$FMS_PAGES" ]; do
     # Reserve the page timeout for the request about to be made. Testing only
     # the elapsed time would let a walk one second inside the budget start a
     # full page and land past the budget, which is what the budget forbids.
-    if [ "$page_count" -gt 0 ] \
-      && [ "$((SECONDS - started + page_timeout))" -ge "$budget" ]; then
+    if [ "$page_count" -gt 0 ] && ! fms_budget_room "$page_timeout"; then
       FMS_FETCH_TRUNCATED=1
       break
     fi
@@ -455,36 +703,150 @@ fms_transport_fetch() {
   rm -f "$accum_file"
 }
 
+# fms_transport_fetch_thread <thread-ts> <cursor> <out-file>
+#
+# The same seam document, for ONE thread, through conversations.replies. Writes
+# {"messages":[...]}, oldest-first, to <out-file> and prints nothing.
+#
+# Returns 0 on a usable document, 1 on a transport or API failure with a
+# human-readable reason in FMS_FETCH_ERROR. FMS_FETCH_THREAD_GONE is set to 1
+# when Slack says the thread no longer exists, which is the caller's signal to
+# stop watching it rather than retry it every cycle forever.
+#
+# Deliberately ONE page. Unlike channel history, replies come back oldest-first
+# from `oldest`, so the page holds the OLDEST unseen replies and anything left
+# behind is NEWER than the cursor this fetch advances to. The remainder is
+# therefore picked up by the next cycle from the advanced position rather than
+# skipped, so a single page drops nothing and needs no backward walk.
+#
+# FMS_FETCH_THREAD_MORE is set to 1 when Slack still had replies behind that
+# page. With the default limit that needs hundreds of new replies inside one
+# cycle, so it should never fire - which is exactly why the caller reports it
+# rather than trusting the reasoning above to hold silently forever.
+#
+# Slack may also return the thread's parent message alongside the replies. Its
+# timestamp is the thread root, which is at or below every watched thread's
+# cursor, so ingest discards it and the cursor advance ignores it.
+# shellcheck disable=SC2034 # FMS_FETCH_ERROR/FMS_FETCH_THREAD_GONE/FMS_FETCH_THREAD_MORE are read by callers after this returns.
+fms_transport_fetch_thread() {
+  local thread=$1 cursor=$2 out=$3
+  local auth_header_file page_file url code ok error rc=0
+
+  FMS_FETCH_ERROR=
+  FMS_FETCH_THREAD_GONE=
+  FMS_FETCH_THREAD_MORE=
+
+  command -v curl >/dev/null 2>&1 || { FMS_FETCH_ERROR="missing curl"; return 1; }
+  command -v jq >/dev/null 2>&1 || { FMS_FETCH_ERROR="missing jq"; return 1; }
+  fms_ts_valid "$thread" || { FMS_FETCH_ERROR="invalid thread timestamp"; return 1; }
+
+  auth_header_file=$(fms_auth_header_file) || { FMS_FETCH_ERROR="invalid bot token"; return 1; }
+  page_file=$(mktemp "${TMPDIR:-/tmp}/fm-slack-thread.XXXXXX") || {
+    rm -f "$auth_header_file"
+    FMS_FETCH_ERROR="cannot buffer the Slack response"
+    return 1
+  }
+
+  url="$FMS_API/conversations.replies?channel=$FMS_CHANNEL_ID&ts=$thread&limit=$FMS_LIMIT&inclusive=false"
+  [ -z "$cursor" ] || url="$url&oldest=$cursor"
+
+  # The same timeout the caller reserved against the shared budget; they must
+  # never drift apart, or a thread request could land past FMS_BUDGET.
+  code=$(curl -m "$FM_SLACK_THREAD_PAGE_TIMEOUT" -s -o "$page_file" -w '%{http_code}' \
+    -H "@$auth_header_file" \
+    -H 'Accept: application/json' \
+    "$url" 2>/dev/null) || { FMS_FETCH_ERROR="cannot reach Slack"; rc=1; }
+
+  if [ "$rc" -eq 0 ]; then
+    case "$code" in
+      200) ;;
+      429) FMS_FETCH_ERROR="Slack rate-limited the thread poll"; rc=1 ;;
+      *) FMS_FETCH_ERROR="Slack returned HTTP $code"; rc=1 ;;
+    esac
+  fi
+
+  if [ "$rc" -eq 0 ]; then
+    # Slack answers an application-level failure with HTTP 200 and ok:false, so
+    # the envelope is authoritative, not the status code.
+    ok=$(jq -r 'if .ok == true then "1" else "" end' "$page_file" 2>/dev/null) || ok=
+    if [ -z "$ok" ]; then
+      error=$(jq -r '.error // "unreadable response"' "$page_file" 2>/dev/null) || error="unreadable response"
+      case "$error" in ''|*[!A-Za-z0-9_.-]*) error="unreadable response" ;; esac
+      case "$error" in thread_not_found|message_not_found) FMS_FETCH_THREAD_GONE=1 ;; esac
+      FMS_FETCH_ERROR="Slack rejected the thread poll: $error"
+      rc=1
+    else
+      case "$(jq -r 'if .has_more == true then "1" else "" end' "$page_file" 2>/dev/null)" in
+        1) FMS_FETCH_THREAD_MORE=1 ;;
+      esac
+    fi
+  fi
+
+  if [ "$rc" -eq 0 ] \
+    && ! jq -c '{messages: ((.messages // []) | sort_by(.ts // ""))}' "$page_file" > "$out" 2>/dev/null; then
+    FMS_FETCH_ERROR="cannot read the Slack response"
+    rc=1
+  fi
+
+  rm -f "$auth_header_file" "$page_file"
+  return "$rc"
+}
+
 # --- transport-independent ingest -------------------------------------------
 #
-# fms_ingest_document <state> <doc-file>
+# fms_ingest_document <state> <doc-file> [thread-ts]
 #
 # Everything that decides what a fetched document MEANS lives here, above the
 # transport seam: the identity gate, the durable inbox, the cursor advance, and
 # the single wake line. Any transport that can produce the seam document gets all
 # of it unchanged.
 #
-# Identity gate - security-critical. A message is eligible ONLY when it is a
-# plain channel message authored by the captain's own resolved Slack user id.
-# Channel membership is not identity: any other member, any bot, and any app is
-# ignored, never stored, and never wakes firstmate. The gate is exact-match and
-# fail-closed - an unset captain id, a message with no author, a subtype, a
-# bot_id, or an app_id all drop the message.
+# With <thread-ts>, the document is one watched thread's replies and the durable
+# position advanced is THAT THREAD's cursor rather than the channel's. Nothing
+# else changes: the identity gate, the inbox, the exactly-once guarantee, and
+# the wake are the same ones, which is why a thread reply reaches firstmate the
+# same way a channel message does.
 #
-# Prints at most ONE line, and only when a new eligible message was stored:
-#   slack-message <ts>              one new message
-#   slack-message <ts> +<n> more    the oldest new message, with n others behind
-# Returns 0 whenever the document was processed, including when nothing was new.
+# Identity gate - security-critical. A message is eligible ONLY when it is a
+# plain message authored by the captain's own resolved Slack user id. Channel
+# membership is not identity: any other member, any bot, and any app is ignored,
+# never stored, and never wakes firstmate. The gate is exact-match and
+# fail-closed - an unset captain id, a message with no author, a subtype, a
+# bot_id, or an app_id all drop the message. That is also what forecloses the
+# feedback loop now that the relay reads threads it posted into: its own replies
+# carry a bot_id, an app_id, and a bot_message subtype, and never the captain's
+# user id.
+#
+# Prints at most ONE wake line (see fms_wake_line), and only when a new eligible
+# message was stored. Returns 0 whenever the document was processed, including
+# when nothing was new.
+#
+# FMS_INGEST_STORED and FMS_INGEST_OLDEST report the same result to a caller
+# that ingests SEVERAL documents in one cycle - the poll ingests the channel and
+# each watched thread - and must fold them into the single bounded wake line the
+# watcher's contract expects instead of printing one line per document.
+# shellcheck disable=SC2034 # FMS_INGEST_STORED/FMS_INGEST_OLDEST are read by callers after this returns.
 fms_ingest_document() {
-  local state=$1 doc=$2
+  local state=$1 doc=$2 thread=${3-}
   local cursor newest eligible ts message line
   local stored=0 first='' extra=0 accounted='' tab=$'\t'
+
+  FMS_INGEST_STORED=0
+  FMS_INGEST_OLDEST=
 
   command -v jq >/dev/null 2>&1 || return 1
   [ -r "$doc" ] || return 1
   fms_user_id_valid "${FMS_CAPTAIN:-}" || return 1
 
-  cursor=$(fms_cursor_read "$state")
+  if [ -n "$thread" ]; then
+    # A watched thread is registered with a cursor before it is ever polled, so
+    # there is no first-activation branch below for it and a thread can never
+    # replay its own history.
+    fms_thread_record_read "$state" "$thread" || return 1
+    cursor=$FMS_THREAD_CURSOR
+  else
+    cursor=$(fms_cursor_read "$state")
+  fi
 
   # The newest timestamp in the whole document, eligible or not: the cursor must
   # clear messages this home deliberately ignored too, or every later poll would
@@ -492,14 +854,15 @@ fms_ingest_document() {
   newest=$(jq -r '[(.messages // [])[].ts // empty] | sort | last // ""' "$doc" 2>/dev/null) || newest=
   [ -z "$newest" ] || fms_ts_valid "$newest" || newest=
 
-  # First activation: adopt the channel's current position and deliver nothing.
-  # Replaying an existing channel on opt-in would be both noisy and unsafe, so
-  # the relay starts listening from now rather than from the channel's history.
+  # First activation, which only the channel can reach: adopt its current
+  # position and deliver nothing. Replaying an existing channel on opt-in would
+  # be both noisy and unsafe, so the relay starts listening from now rather than
+  # from the channel's history.
   if [ -z "$cursor" ]; then
     if [ -n "$newest" ]; then
-      fms_cursor_write "$state" "$newest" || return 1
+      fms_cursor_advance "$state" "$thread" "$newest" || return 1
     else
-      fms_cursor_write "$state" "0.000000" || return 1
+      fms_cursor_advance "$state" "$thread" "0.000000" || return 1
     fi
     return 0
   fi
@@ -540,7 +903,11 @@ fms_ingest_document() {
       # and deletes those entries, and without the advance the next poll would
       # refetch and redeliver them.
       *)
-        [ -z "$accounted" ] || fms_cursor_write "$state" "$accounted" || true
+        [ -z "$accounted" ] || fms_cursor_advance "$state" "$thread" "$accounted" || true
+        # Report what DID land before the failure, so a caller folding several
+        # documents still announces the messages already committed to the inbox.
+        FMS_INGEST_STORED=$stored
+        FMS_INGEST_OLDEST=$first
         return 1
         ;;
     esac
@@ -552,13 +919,24 @@ $eligible
 EOF
 
   if [ -n "$newest" ] && fms_ts_newer "$newest" "$cursor"; then
-    fms_cursor_write "$state" "$newest" || return 1
+    fms_cursor_advance "$state" "$thread" "$newest" || return 1
   fi
 
+  FMS_INGEST_STORED=$stored
+  FMS_INGEST_OLDEST=$first
   [ "$stored" -gt 0 ] || return 0
-  line="slack-message $first"
-  [ "$extra" -eq 0 ] || line="$line +$extra more"
-  printf '%s\n' "$line"
+  fms_wake_line "$first" "$extra"
+}
+
+# Advance the durable position this document was read against: the channel
+# cursor, or one watched thread's cursor when <thread-ts> is given. Reading a
+# thread also counts as thread activity, which is what keeps a thread the
+# captain is still using inside the rolling watch window.
+fms_cursor_advance() {  # <state> <thread-ts|""> <ts>
+  local state=$1 thread=$2 ts=$3 now
+  [ -n "$thread" ] || { fms_cursor_write "$state" "$ts"; return; }
+  now=$(fms_thread_now) || now=$FMS_THREAD_ACTIVE
+  fms_thread_write "$state" "$thread" "$ts" "$now" "$FMS_THREAD_POLLED"
 }
 
 # --- generated watcher check shim -------------------------------------------

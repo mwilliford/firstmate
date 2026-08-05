@@ -14,8 +14,9 @@ metadata:
 # fms-respond
 
 The direct Slack relay lets the captain steer this firstmate from Slack while away from the terminal.
-It is a direct client against a Slack app the captain owns, polling one private channel; no external service carries the traffic.
+It is a direct client against a Slack app the captain owns, polling one private channel and the threads it has replied in; no external service carries the traffic.
 A new message arrives through the watcher as a `check:` wake whose payload is `slack-message <ts>`, or `slack-message <ts> +<n> more` when several arrived at once.
+A message from a thread arrives the same way and is handled the same way.
 
 This runs only when the relay is on (the captain put `FMS_BOT_TOKEN`, `FMS_CHANNEL`, and `FMS_CAPTAIN_USER` in `.env`; see [`docs/configuration.md`](../../../docs/configuration.md#slack-relay-env)).
 If you ever see a `slack-message` wake with the relay unconfigured, do nothing.
@@ -82,12 +83,15 @@ Post the terminal outcome before the work is cleaned up, so a thread never ends 
 
 There is no relay-side cap on follow-ups, so restraint is yours to keep.
 
-## What the captain sees, and one boundary to know
+## What the captain sees
 
-The relay reads the channel's own messages.
-Slack does not return thread replies in channel history, so a message the captain types *inside* a thread does not reach firstmate - only messages posted to the channel itself do.
-That is why replies go into threads: the channel stays a clean list of the captain's orders.
-If a captain seems to be answering inside a thread and going unheard, say so in that thread and ask for the next instruction in the channel.
+The channel stays a clean list of the captain's orders, and each order's conversation lives in its thread.
+The captain can answer either way: the relay reads the channel, and it also reads back the threads it replied in, so an in-thread answer reaches you exactly like a channel message.
+Never tell the captain to avoid threads or to repeat an in-thread message in the channel.
+
+A message that arrived from a thread is stored with a `.thread_ts`, and `bin/fm-slack-reply.sh <ts>` uses it, so answering it keeps the conversation where it already is.
+`docs/configuration.md` owns which threads are watched and for how long.
+Reading threads grants no new authority - the limit above is unchanged.
 
 ## Dry run
 

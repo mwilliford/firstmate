@@ -14,6 +14,15 @@
 # rather than an interleaved transcript. With the inbox entry already drained,
 # <ts> itself is used, which starts a thread on that message.
 #
+# A posted reply also REGISTERS its thread for watching, under
+# state/slack-relay/threads/<thread_ts>. That is what closes the loop the thread
+# opens: the captain can answer where the conversation is, and fm-slack-poll.sh
+# reads that thread back. Registration never rewinds an already-watched thread's
+# cursor, so replying into a live thread cannot replay it.
+#
+# Only a reply that actually landed registers a thread. A dry-run posts nothing,
+# so there is no thread to read back and none is registered.
+#
 # The --text-file and stdin forms exist so a caller never has to inline reply
 # text into a shell command, where expansion or quote-breakage could bite; the
 # positional <text> form is kept for short replies and tests.
@@ -153,5 +162,12 @@ while [ "$i" -lt "$COUNT" ]; do
   fi
   i=$((i + 1))
 done
+
+# The reply landed, so the captain now has somewhere to answer that is not the
+# channel. Watch that thread. A failure here is not worth failing a delivered
+# reply over, but it does mean an in-thread answer would go unheard, so say so.
+if ! fms_thread_register "$STATE" "$THREAD_TS"; then
+  printf 'warning: the reply landed but its thread could not be watched; an in-thread answer may go unread\n' >&2
+fi
 
 printf '%s\n' "$TS"

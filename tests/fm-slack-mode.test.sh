@@ -30,8 +30,12 @@ BOT=U0BN4MBQ04A
 
 # A fakebin `curl` standing in for Slack. conversations.history answers from
 # FAKE_HISTORY_BODY, or from FAKE_HISTORY_BODY_<n> when a per-call sequence is
-# set up (n counts from 1). chat.postMessage answers from FAKE_POST_BODY. Each
-# call is recorded to FAKE_CURL_LOG, and the HTTP code is printed to stdout
+# set up (n counts from 1). conversations.replies answers from
+# FAKE_REPLIES_BODY_<thread ts with dots as underscores> when that is set, and
+# from FAKE_REPLIES_BODY otherwise. chat.postMessage answers from
+# FAKE_POST_BODY. FAKE_CURL_SLEEP_HISTORY and FAKE_CURL_SLEEP_REPLIES make a
+# call take real seconds, which is how the shared fetch budget is exercised.
+# Each call is recorded to FAKE_CURL_LOG, and the HTTP code is printed to stdout
 # exactly as the real `-w '%{http_code}'` would.
 make_fake_curl() {
   local dir=$1 fakebin
@@ -80,8 +84,21 @@ case "$url" in
     eval "body=\${FAKE_HISTORY_BODY_$n:-}"
     [ -n "$body" ] || body=${FAKE_HISTORY_BODY:-}
     [ -n "$body" ] || body='{"ok":true,"messages":[]}'
+    [ -z "${FAKE_CURL_SLEEP_HISTORY:-}" ] || sleep "$FAKE_CURL_SLEEP_HISTORY"
     [ -n "$ofile" ] && printf '%s' "$body" > "$ofile"
     printf '%s' "${FAKE_HISTORY_CODE:-200}"
+    ;;
+  */conversations.replies*)
+    thread=${url#*ts=}
+    thread=${thread%%&*}
+    key=$(printf '%s' "$thread" | tr '.' '_')
+    body=""
+    eval "body=\${FAKE_REPLIES_BODY_$key:-}"
+    [ -n "$body" ] || body=${FAKE_REPLIES_BODY:-}
+    [ -n "$body" ] || body='{"ok":true,"messages":[]}'
+    [ -z "${FAKE_CURL_SLEEP_REPLIES:-}" ] || sleep "$FAKE_CURL_SLEEP_REPLIES"
+    [ -n "$ofile" ] && printf '%s' "$body" > "$ofile"
+    printf '%s' "${FAKE_REPLIES_CODE:-200}"
     ;;
   */chat.postMessage*)
     post_body=${FAKE_POST_BODY:-}
@@ -148,6 +165,44 @@ history_page() {  # <has_more> <message-json>...
     shift
   done
   printf '%s]}' "$out"
+}
+
+captain_thread_reply() {  # <ts> <thread-ts> <text>
+  printf '{"type":"message","user":"%s","text":"%s","ts":"%s","thread_ts":"%s"}' \
+    "$CAPTAIN" "$3" "$1" "$2"
+}
+
+# The relay's own in-thread reply, exactly as Slack renders a bot post: a
+# bot_message subtype, a bot_id, and an app_id. Now that the relay reads the
+# threads it posts into, this is the feedback loop the identity gate must refuse.
+relay_thread_reply() {  # <ts> <thread-ts> <text>
+  printf '{"type":"message","subtype":"bot_message","bot_id":"B0BN4MB","app_id":"A0BN4MB","username":"firstmate","text":"%s","ts":"%s","thread_ts":"%s"}' \
+    "$3" "$1" "$2"
+}
+
+# Drive the watched-thread record through the relay's own writer rather than
+# hand-building the file, so these tests exercise the same path the relay uses.
+write_thread_record() {  # <home> <thread-ts> <cursor> <active> <polled>
+  PATH="$BASE_PATH" bash -c '
+    . "$1/bin/fm-slack-lib.sh"
+    fms_thread_write "$2/state" "$3" "$4" "$5" "$6"
+  ' _ "$ROOT" "$1" "$2" "$3" "$4" "$5" \
+    || fail "could not seed the watched-thread record for $2"
+}
+
+thread_cursor() {  # <home> <thread-ts>
+  PATH="$BASE_PATH" bash -c '
+    . "$1/bin/fm-slack-lib.sh"
+    fms_thread_record_read "$2/state" "$3" || exit 1
+    printf "%s" "$FMS_THREAD_CURSOR"
+  ' _ "$ROOT" "$1" "$2"
+}
+
+# The threads a poll actually requested, in call order.
+requested_threads() {  # <curl-log>
+  grep '^url=' "$1" 2>/dev/null \
+    | grep 'conversations\.replies' \
+    | sed -e 's/.*[&?]ts=//' -e 's/&.*//' || true
 }
 
 run_poll() {  # <home> <fakebin> [env assignments...]
@@ -568,6 +623,245 @@ test_ingest_is_transport_independent() {
   pass "ingest, identity gate, inbox, cursor, and wake are independent of the transport"
 }
 
+# --- thread replies ---------------------------------------------------------
+#
+# The relay answers in threads, and conversations.history never returns thread
+# replies. Until the relay read its own threads back, the captain answering
+# where firstmate put the conversation went unheard.
+
+test_reply_registers_its_thread_for_watching() {
+  local home fakebin record
+  home=$(make_home reply-registers)
+  fakebin=$(make_fake_curl "$home")
+  env PATH="$fakebin:$BASE_PATH" FM_HOME="$home" \
+    "$ROOT/bin/fm-slack-reply.sh" 1700000201.002010 'on it' >/dev/null
+  record="$home/state/slack-relay/threads/1700000201.002010"
+  assert_present "$record" "a posted reply must start watching its thread"
+  [ "$(path_mode "$record")" = 600 ] || fail "a watched-thread record must be private"
+  [ "$(path_mode "$home/state/slack-relay/threads")" = 700 ] \
+    || fail "the watched-thread directory must be private"
+  [ "$(thread_cursor "$home" 1700000201.002010)" = 1700000201.002010 ] \
+    || fail "a newly watched thread must start at its own root, with nothing outstanding"
+
+  # A dry run posts nothing, so there is no thread to read back.
+  env PATH="$fakebin:$BASE_PATH" FM_HOME="$home" FMS_DRY_RUN=1 \
+    "$ROOT/bin/fm-slack-reply.sh" 1700000202.002020 'preview only' >/dev/null 2>&1
+  assert_absent "$home/state/slack-relay/threads/1700000202.002020" \
+    "a dry-run reply must not watch a thread it never created"
+  pass "posting a reply starts watching its thread; a dry run does not"
+}
+
+test_in_thread_captain_reply_reaches_firstmate_exactly_once() {
+  local home fakebin out root_ts reply_ts replies
+  home=$(make_home thread-inbound)
+  fakebin=$(make_fake_curl "$home")
+  seed_cursor "$home" "$fakebin" 1700000200.000000
+  root_ts=1700000210.002100
+  reply_ts=1700000212.002120
+
+  # The captain asks in the channel; firstmate answers in a thread on that ask.
+  out=$(FAKE_HISTORY_BODY=$(history_body "$(captain_message "$root_ts" 'check the deploy')") \
+    run_poll "$home" "$fakebin")
+  [ "$out" = "slack-message $root_ts" ] || fail "the channel ask must wake once (got: $out)"
+  env PATH="$fakebin:$BASE_PATH" FM_HOME="$home" \
+    "$ROOT/bin/fm-slack-reply.sh" "$root_ts" 'aye, looking now' >/dev/null
+  rm -f "$home/state/slack-inbox/$root_ts.json"
+
+  # Now the captain answers INSIDE that thread, where channel history will never
+  # show it. conversations.replies returns the parent and the relay's own reply
+  # alongside it, and neither may produce anything.
+  replies=$(history_body \
+    "$(captain_message "$root_ts" 'check the deploy')" \
+    "$(relay_thread_reply 1700000211.002110 "$root_ts" 'aye, looking now')" \
+    "$(captain_thread_reply "$reply_ts" "$root_ts" 'roll it back if it is red')")
+  out=$(FAKE_REPLIES_BODY="$replies" run_poll "$home" "$fakebin")
+  [ "$out" = "slack-message $reply_ts" ] \
+    || fail "a reply inside the relay's own thread must wake firstmate (got: $out)"
+  assert_present "$home/state/slack-inbox/$reply_ts.json" \
+    "an in-thread reply must be stored exactly like a channel message"
+  assert_grep "\"thread_ts\":\"$root_ts\"" "$home/state/slack-inbox/$reply_ts.json" \
+    "a stored thread reply must carry the thread to answer back in"
+  [ "$(find "$home/state/slack-inbox" -name '*.json' | wc -l | tr -d ' ')" = 1 ] \
+    || fail "exactly one inbox entry must exist"
+
+  # Polled again against the same thread: the per-thread cursor suppresses both
+  # the entry and the wake, the same contract the channel cursor keeps.
+  out=$(FAKE_REPLIES_BODY="$replies" run_poll "$home" "$fakebin")
+  [ -z "$out" ] || fail "re-polling a thread must not wake again (got: $out)"
+  [ "$(find "$home/state/slack-inbox" -name '*.json' | wc -l | tr -d ' ')" = 1 ] \
+    || fail "re-polling a thread must not add a second entry"
+
+  # And a restart, which drains the inbox, must replay nothing.
+  rm -rf "$home/state/slack-inbox"
+  out=$(FAKE_REPLIES_BODY="$replies" run_poll "$home" "$fakebin")
+  [ -z "$out" ] || fail "a restart must not replay a delivered thread reply (got: $out)"
+  assert_absent "$home/state/slack-inbox/$reply_ts.json" \
+    "a restart must not re-store a delivered thread reply"
+  pass "a captain reply inside the relay's own thread arrives exactly once and survives a restart"
+}
+
+test_relay_never_ingests_its_own_thread_reply() {
+  local home fakebin out root_ts
+  # Reading its own threads makes the relay's replies reachable by the poll for
+  # the first time. Ingesting one would be a feedback loop: firstmate answering
+  # itself, forever.
+  home=$(make_home thread-loop)
+  fakebin=$(make_fake_curl "$home")
+  seed_cursor "$home" "$fakebin" 1700000300.000000
+  root_ts=1700000310.003100
+  write_thread_record "$home" "$root_ts" "$root_ts" "$(date +%s)" 0
+
+  out=$(FAKE_REPLIES_BODY=$(history_body \
+      "$(relay_thread_reply 1700000311.003110 "$root_ts" 'the deploy is green')" \
+      "{\"type\":\"message\",\"app_id\":\"A789\",\"user\":\"$CAPTAIN\",\"text\":\"app automation\",\"ts\":\"1700000312.003120\",\"thread_ts\":\"$root_ts\"}") \
+    run_poll "$home" "$fakebin")
+  [ -z "$out" ] || fail "the relay's own thread reply must never wake it (got: $out)"
+  assert_absent "$home/state/slack-inbox" "the relay's own reply must never be stored"
+  [ "$(thread_cursor "$home" "$root_ts")" = 1700000312.003120 ] \
+    || fail "an ignored thread message must still clear the thread cursor"
+  pass "the relay's own in-thread replies are never ingested: the loop stays closed"
+}
+
+test_channel_and_thread_messages_fold_into_one_wake() {
+  local home fakebin out root_ts
+  # The watcher's contract is one bounded wake line however many messages
+  # arrived - now across two places they can arrive from.
+  home=$(make_home thread-fold)
+  fakebin=$(make_fake_curl "$home")
+  seed_cursor "$home" "$fakebin" 1700000700.000000
+  root_ts=1700000710.007100
+  write_thread_record "$home" "$root_ts" "$root_ts" "$(date +%s)" 0
+
+  out=$(FAKE_HISTORY_BODY=$(history_body "$(captain_message 1700000730.007300 'and one in the channel')") \
+    FAKE_REPLIES_BODY=$(history_body \
+      "$(captain_thread_reply 1700000720.007200 "$root_ts" 'in the thread')") \
+    run_poll "$home" "$fakebin")
+  # The oldest is the thread reply, even though the channel was read first.
+  [ "$out" = "slack-message 1700000720.007200 +1 more" ] \
+    || fail "one cycle must produce one bounded wake naming the oldest message (got: $out)"
+  [ "$(find "$home/state/slack-inbox" -name '*.json' | wc -l | tr -d ' ')" = 2 ] \
+    || fail "both the channel message and the thread reply must be stored"
+  pass "channel and thread messages in one cycle fold into a single bounded wake line"
+}
+
+test_thread_watch_expires_outside_the_rolling_window() {
+  local home fakebin out now log
+  home=$(make_home thread-window)
+  fakebin=$(make_fake_curl "$home")
+  seed_cursor "$home" "$fakebin" 1700000400.000000
+  now=$(date +%s)
+  write_thread_record "$home" 1700000410.004100 1700000410.004100 "$((now - 400))" 0
+  write_thread_record "$home" 1700000420.004200 1700000420.004200 "$now" 0
+
+  log="$home/window-curl.log"
+  out=$(FAKE_CURL_LOG="$log" run_poll "$home" "$fakebin" FMS_THREAD_WATCH_SECS=300)
+  [ -z "$out" ] || fail "a poll with nothing new must stay silent (got: $out)"
+  assert_absent "$home/state/slack-relay/threads/1700000410.004100" \
+    "a thread outside the window must stop being watched"
+  assert_present "$home/state/slack-relay/threads/1700000420.004200" \
+    "a thread inside the window must stay watched"
+  [ "$(requested_threads "$log")" = 1700000420.004200 ] \
+    || fail "only a thread inside the window may be polled (got: $(requested_threads "$log"))"
+  pass "the watch set is bounded by a configurable rolling activity window"
+}
+
+test_thread_watch_set_is_capped() {
+  local home fakebin out now log
+  home=$(make_home thread-cap)
+  fakebin=$(make_fake_curl "$home")
+  seed_cursor "$home" "$fakebin" 1700000500.000000
+  now=$(date +%s)
+  write_thread_record "$home" 1700000510.005100 1700000510.005100 "$((now - 30))" 0
+  write_thread_record "$home" 1700000520.005200 1700000520.005200 "$((now - 20))" 0
+  write_thread_record "$home" 1700000530.005300 1700000530.005300 "$((now - 10))" 0
+
+  log="$home/cap-curl.log"
+  out=$(FAKE_CURL_LOG="$log" run_poll "$home" "$fakebin" FMS_THREAD_WATCH_MAX=2)
+  [ -z "$out" ] || fail "a poll with nothing new must stay silent (got: $out)"
+  assert_absent "$home/state/slack-relay/threads/1700000510.005100" \
+    "the ceiling must retire the least recently active thread"
+  [ "$(requested_threads "$log" | wc -l | tr -d ' ')" = 2 ] \
+    || fail "the ceiling must bound how many threads one cycle can poll"
+  pass "the watch set has a ceiling, retiring the least recently active threads"
+}
+
+test_thread_with_replies_behind_one_page_reports_once() {
+  local home fakebin out root_ts
+  # One page holds hundreds of replies, so this should never happen in practice.
+  # It is reported anyway rather than left to the reasoning that one page is
+  # always enough - which is the kind of assumption that rots silently.
+  home=$(make_home thread-more)
+  fakebin=$(make_fake_curl "$home")
+  seed_cursor "$home" "$fakebin" 1700000800.000000
+  root_ts=1700000810.008100
+  write_thread_record "$home" "$root_ts" "$root_ts" "$(date +%s)" 0
+
+  out=$(FAKE_REPLIES_BODY=$(history_page true \
+      "$(captain_thread_reply 1700000811.008110 "$root_ts" 'first of many')") \
+    run_poll "$home" "$fakebin")
+  case "$out" in
+    *"slack-mode-error a Slack thread had more replies"*) ;;
+    *) fail "replies behind one page must be reported (got: $out)" ;;
+  esac
+  case "$out" in
+    *"slack-message 1700000811.008110"*) ;;
+    *) fail "the fetched replies must still be delivered (got: $out)" ;;
+  esac
+
+  out=$(FAKE_REPLIES_BODY=$(history_page true \
+      "$(captain_thread_reply 1700000812.008120 "$root_ts" 'next one')") \
+    run_poll "$home" "$fakebin")
+  case "$out" in
+    *slack-mode-error*) fail "a repeated thread truncation must not re-warn (got: $out)" ;;
+  esac
+
+  out=$(FAKE_REPLIES_BODY=$(history_body \
+      "$(captain_thread_reply 1700000813.008130 "$root_ts" 'caught up')") \
+    run_poll "$home" "$fakebin")
+  [ "$out" = "slack-message 1700000813.008130" ] \
+    || fail "a complete thread page must deliver without a warning (got: $out)"
+  assert_absent "$home/state/slack-relay/slack-poll.thread-truncated" \
+    "catching up must clear the thread truncation marker"
+  pass "replies behind one thread page are reported once and still delivered"
+}
+
+test_thread_polling_shares_the_budget_and_rotates_fairly() {
+  local home fakebin out now log first second
+  # Thread polling adds requests to a cycle, so it lives inside the SAME budget
+  # as the channel walk rather than beside it. What does not fit is deferred to
+  # the next cycle with its cursor untouched, never dropped.
+  home=$(make_home thread-budget)
+  fakebin=$(make_fake_curl "$home")
+  seed_cursor "$home" "$fakebin" 1700000600.000000
+  now=$(date +%s)
+  first=1700000610.006100
+  second=1700000620.006200
+  # Equally active, different rotation position: `first` is due before `second`.
+  write_thread_record "$home" "$first" "$first" "$now" 100
+  write_thread_record "$home" "$second" "$second" "$now" 200
+
+  log="$home/budget-curl.log"
+  out=$(FAKE_CURL_LOG="$log" FAKE_CURL_SLEEP_REPLIES=3 \
+    run_poll "$home" "$fakebin" FMS_FETCH_BUDGET=5)
+  [ "$(requested_threads "$log")" = "$first" ] \
+    || fail "a spent budget must defer the second thread (got: $(requested_threads "$log"))"
+  [ "$(thread_cursor "$home" "$second")" = "$second" ] \
+    || fail "a deferred thread's cursor must not move"
+
+  # Next cycle: the deferred thread is now the least recently polled, so it goes
+  # first - and the message waiting in it arrives rather than being lost.
+  log="$home/budget-curl-2.log"
+  out=$(FAKE_CURL_LOG="$log" \
+    FAKE_REPLIES_BODY_1700000620_006200=$(history_body \
+      "$(captain_thread_reply 1700000622.006220 "$second" 'still waiting on this')") \
+    run_poll "$home" "$fakebin")
+  [ "$(requested_threads "$log" | head -n1)" = "$second" ] \
+    || fail "the deferred thread must be first in line on the next cycle"
+  [ "$out" = "slack-message 1700000622.006220" ] \
+    || fail "a deferred thread's message must arrive on the next cycle (got: $out)"
+  pass "thread polling lives inside the shared fetch budget, deferring rather than dropping"
+}
+
 test_reply_dry_run_needs_no_token_or_network() {
   local home out rc record
   home="$TMP_ROOT/reply-dry"; mkdir -p "$home"
@@ -809,6 +1103,14 @@ test_several_new_messages_wake_once_naming_the_oldest
 test_poll_walks_extra_pages_backwards
 test_poll_reports_a_skipped_tail_once
 test_ingest_is_transport_independent
+test_reply_registers_its_thread_for_watching
+test_in_thread_captain_reply_reaches_firstmate_exactly_once
+test_relay_never_ingests_its_own_thread_reply
+test_channel_and_thread_messages_fold_into_one_wake
+test_thread_watch_expires_outside_the_rolling_window
+test_thread_watch_set_is_capped
+test_thread_with_replies_behind_one_page_reports_once
+test_thread_polling_shares_the_budget_and_rotates_fairly
 test_reply_dry_run_needs_no_token_or_network
 test_reply_posts_in_thread
 test_reply_threads_onto_an_existing_thread

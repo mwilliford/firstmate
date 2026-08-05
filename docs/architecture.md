@@ -272,7 +272,7 @@ The [X mode configuration reference](configuration.md#promised-public-replies-st
 
 ## Optional Slack relay
 
-The Slack relay is opt-in inbound steering: the captain sends firstmate a message in a private Slack channel and gets an in-thread answer back.
+The Slack relay is opt-in inbound steering: the captain sends firstmate a message in a private Slack channel, gets an in-thread answer back, and can carry on in that thread.
 It is architecturally independent of X mode and shares none of its request path.
 Where X mode reaches a shared external relay that owns the public identity, the Slack relay is a direct client from this home to a Slack app the captain owns, so no third-party service carries fleet traffic and there is no inbound listener, webhook, or public endpoint to defend.
 A user enables it by putting `FMS_BOT_TOKEN`, `FMS_CHANNEL`, and `FMS_CAPTAIN_USER` in the firstmate home's gitignored `.env`; the [Slack relay configuration reference](configuration.md#slack-relay-env) owns the schema, generated state, and opt-out mechanics.
@@ -285,11 +285,19 @@ The relay's authority is exactly X mode's: reversible lifecycle work and replies
 Dispatch reuses existing mechanism rather than adding a control plane.
 Bootstrap generates `state/slack-watch.check.sh` and binds it with `bin/fm-check-register.sh`, so the watcher runs it through the same hash-validated registered custom-check path any other intentional check uses, and both relays share the one generated 30-second cadence artifact.
 Delivery is made exactly-once by a durable cursor in `state/slack-relay/cursor` rather than by inbox bookkeeping, so a restart never replays the channel and an ignored message still clears.
-That cursor and the relay's diagnostic dedupe markers share one relay-owned `state/slack-relay/` directory because each is written as a private artifact, whose containing directory must be mode `0700`; `state/` itself is created at the ambient umask and is not.
+That cursor, the watched-thread records below, and the relay's diagnostic dedupe markers share one relay-owned `state/slack-relay/` directory because each is written as a private artifact, whose containing directory must be mode `0700`; `state/` itself is created at the ambient umask and is not.
 New messages are stored as `state/slack-inbox/<ts>.json` and produce one bounded wake line regardless of how many arrived.
 
+Replying in thread keeps the channel a readable list of asks, but it also invites an answer that `conversations.history` will never return, so the relay reads its own threads back.
+Each reply it posts registers that thread, and the poll fetches those threads through `conversations.replies` in the same cycle.
+Cursor scope follows from the same fact: a thread reply never appears in channel history, so it cannot be ordered by the channel cursor, and each watched thread carries its own instead.
+Reading a thread makes the relay's own replies reachable by the poll for the first time; the identity gate is what forecloses that loop, unchanged and applied in threads exactly as in the channel.
+Cost is bounded by making thread requests draw on the one per-cycle fetch budget the channel walk already had, because what has to stay inside `FM_CHECK_TIMEOUT` is the whole check; a thread that does not fit keeps its cursor and waits a cycle rather than being dropped.
+The [Slack relay configuration reference](configuration.md#slack-relay-env) owns the watch window, the ceiling, and the budget's exact values.
+
 Fetching is deliberately isolated behind a seam so the transport can change without touching what the messages mean.
-`bin/fm-slack-lib.sh` splits `fms_transport_fetch`, the only function aware of Slack HTTP, from `fms_ingest_document`, which owns the identity gate, the inbox, the cursor advance, and the wake, with a single oldest-first `{"messages":[...]}` document between them.
+`bin/fm-slack-lib.sh` splits the transport fetchers, the only functions aware of Slack HTTP, from `fms_ingest_document`, which owns the identity gate, the inbox, the cursor advance, and the wake, with a single oldest-first `{"messages":[...]}` document between them.
+Thread polling is the first proof that it holds: it added a second fetcher and a cursor scope, and changed nothing about what a message means.
 A future Socket Mode or Events API source therefore replaces one function and inherits the gate, the cursor, the wake, and the reply path unchanged.
 
 ## Project memory belongs to projects

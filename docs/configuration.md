@@ -439,6 +439,7 @@ Unlike the X-mode reader, an unquoted Slack value ends at a whitespace-preceded 
 
 The captain creates a Slack app in their own workspace, adds the bot to the private steering channel, and installs it with `groups:history` (private-channel history) and `chat:write`.
 `channels:history` is the equivalent scope for a public channel; the relay reads whichever the channel requires through the same `conversations.history` call.
+Reading thread replies needs no additional scope, because `conversations.replies` reads history under the same one.
 The relay never lists conversations, so `channels:read` is not needed.
 `FMS_CAPTAIN_USER` is resolved once at setup, from the captain's Slack profile ("Copy member ID") or from `users.lookupByEmail`, and written into `.env`.
 It is security-critical rather than cosmetic: without it the relay refuses to deliver anything at all.
@@ -466,29 +467,55 @@ A Slack-only home still needs the live supervision cycle, because the poll runs 
 `bin/fm-slack-poll.sh` calls `conversations.history` for `FMS_CHANNEL` with `Authorization: Bearer <FMS_BOT_TOKEN>`, sent from a private file so the token never appears in the process arguments.
 Slack answers an application-level failure with HTTP 200 and `ok:false`, so the response envelope is authoritative rather than the status code.
 `state/slack-relay/cursor` records the newest timestamp already accounted for, which is what makes delivery exactly-once: a restart never replays the channel, and an ignored message still clears the cursor so it is not re-read forever.
-The cursor and the relay's diagnostic dedupe markers live together in the relay-owned `state/slack-relay/` directory, which the relay creates at mode `0700` on first use, because each is a private artifact and a private artifact's containing directory must be `0700`; `state/` itself is created at the ambient umask and is not.
+The cursor, the watched-thread records described below, and the relay's diagnostic dedupe markers live together in the relay-owned `state/slack-relay/` directory, which the relay creates at mode `0700` on first use, because each is a private artifact and a private artifact's containing directory must be `0700`; `state/` itself is created at the ambient umask and is not.
 The first poll after activation adopts the channel's current position and delivers nothing, so opting in never replays existing history.
 Each new eligible message is stored at `state/slack-inbox/<ts>.json` and wakes firstmate once with `slack-message <ts>`, or `slack-message <ts> +<n> more` when several arrived in the same cycle; the wake stays one bounded line regardless of how many messages landed.
-`FMS_HISTORY_LIMIT`, `FMS_HISTORY_MAX_PAGES`, and `FMS_FETCH_BUDGET` bound how far one poll walks backwards through unread history, in messages, pages, and elapsed seconds; the time budget keeps the whole walk inside `FM_CHECK_TIMEOUT` so a check can never be killed mid-write and starve the supervision loop.
+`FMS_HISTORY_LIMIT`, `FMS_HISTORY_MAX_PAGES`, and `FMS_FETCH_BUDGET` bound how far one poll walks backwards through unread history, in messages, pages, and elapsed seconds; the time budget keeps the whole cycle - the channel walk and every watched-thread request together - inside `FM_CHECK_TIMEOUT` so a check can never be killed mid-write and starve the supervision loop.
 `FMS_FETCH_BUDGET` is clamped to 5-20 seconds for that reason, and the walk reserves one page timeout for the request it is about to make rather than only checking the time already spent.
 Together those keep even a ceiling-value walk clear of the watcher's 30s `FM_CHECK_TIMEOUT`, with room left for the ingest pass that follows it, instead of finishing one page past the budget.
 When more history remains than those budgets allow, the newest messages are still delivered and the skipped tail is reported once rather than dropped silently.
 Auth, dependency, and configuration failures are reported once as `slack-mode-error ...` and stay quiet until the condition changes or clears.
 
-`bin/fm-slack-reply.sh` posts through `chat.postMessage` and always replies IN THREAD, using the originating message's `thread_ts` when the captain wrote inside an existing thread and its own timestamp otherwise, so the channel stays a readable list of asks.
+`bin/fm-slack-reply.sh` posts through `chat.postMessage` and always replies IN THREAD, using the originating message's `thread_ts` when the captain wrote inside an existing thread and its own timestamp otherwise, so the channel stays a readable list of asks and the captain can answer in the thread.
 A reply longer than `FMS_REPLY_MAX_CHARS` is split into a numbered sequence of at most `FMS_THREAD_MAX` in-thread messages.
 Set `FMS_DRY_RUN` to preview a reply without posting: the would-be request is recorded to `state/slack-outbox/<ts>.json`, a `DRY RUN` summary goes to stderr, the originating timestamp is echoed, and the exit is 0.
 Truthy means anything except unset, empty, `0`, `false`, `no`, or `off`.
 That path needs `jq` to build the payload but neither a token nor the network, so every reply path is testable without a credential.
 
-Slack does not return thread replies in channel history, so the relay sees only messages posted to the channel itself.
-A captain message typed inside a thread does not reach firstmate; that is the same property that keeps firstmate's own in-thread replies from feeding back into the poll.
+### Thread replies
+
+The captain can answer in the thread, which is where firstmate put the conversation.
+
+`conversations.history` does not return thread replies, so the channel poll alone would never see one.
+Every reply `bin/fm-slack-reply.sh` actually posts therefore registers its thread under `state/slack-relay/threads/<thread_ts>`, and `bin/fm-slack-poll.sh` reads those threads back through `conversations.replies` in the same cycle.
+A dry-run reply posts nothing, so it registers nothing.
+An in-thread reply is stored, woken on, and answered exactly like a channel message, and the stored entry carries its `thread_ts` so the answer returns to the right thread.
+
+Each watched thread carries its own cursor, because a thread reply never appears in channel history and so cannot be ordered by the channel cursor.
+That per-thread cursor is the same exactly-once contract applied per thread: a restart replays nothing, and registering a thread again never rewinds it.
+A newly watched thread starts at its own root, which the channel poll already delivered, so it begins with nothing outstanding.
+A thread record that cannot be read is retired rather than re-seeded, because re-seeding would replay that thread; the next reply posted into it registers it again from a safe position.
+
+The watch set is bounded twice.
+`FMS_THREAD_WATCH_SECS` (default 86400, one day, clamped to 300-604800) is the rolling window: a thread stops being polled once it has gone that long without being replied in or read from.
+`FMS_THREAD_WATCH_MAX` (default 20, clamped to 1-100) is the ceiling, retiring the least recently active threads beyond it, and it also bounds the request rate this relay puts on `conversations.replies` - raising it gives that away.
+
+Thread requests draw on the same `FMS_FETCH_BUDGET` as the channel walk rather than a budget of their own, because what has to stay inside `FM_CHECK_TIMEOUT` is the whole check.
+Threads are polled least recently polled first, so none starves behind a busier one, and a thread that cannot also finish inside the budget is left with its cursor untouched and is first in line next cycle.
+A spent budget therefore delays a message by one cycle and never drops one.
+A thread Slack reports as gone is retired instead of retried forever; every other thread-fetch failure is transient and left alone, and the conditions worth reporting - auth, rate limiting, an unreachable Slack - already fail the channel fetch and are reported there.
+One request takes `FMS_HISTORY_LIMIT` replies, which should always be the whole remainder of a thread; if Slack ever reports more behind it, that is reported once rather than left to a silent assumption, and those replies arrive on the next cycle.
+
+The identity gate is unchanged and applies in a thread exactly as in the channel: only `FMS_CAPTAIN_USER` is eligible.
+That is also what forecloses the feedback loop reading its own threads would otherwise open, since the relay's own replies carry a `bot_id`, an `app_id`, and a `bot_message` subtype, and never the captain's user id.
+Reading a thread grants no new authority: it changes only where messages are read from, never what a Slack message may authorize.
 
 ### Transport seam
 
 Polling is v1.
 `bin/fm-slack-lib.sh` isolates fetching from everything downstream of it, behind a single JSON document `{"messages": [ <slack message object>, ... ]}` ordered oldest-first.
-`fms_transport_fetch` is the only function that knows how that document is obtained - HTTP short-poll, bearer auth, backward pagination, Slack's `ok`/`error` envelope - and `fms_ingest_document` is the only function that decides what it means: the identity gate, the inbox, the cursor advance, and the wake.
+`fms_transport_fetch` and `fms_transport_fetch_thread` are the only functions that know how that document is obtained - HTTP short-poll, bearer auth, backward pagination, Slack's `ok`/`error` envelope - and `fms_ingest_document` is the only function that decides what it means: the identity gate, the inbox, the cursor advance, and the wake.
+Thread polling is what that seam bought: it needed a second fetcher and a cursor scope, and nothing else.
 A future Socket Mode websocket or Events API forwarder therefore has one obligation, to produce that document and call `fms_ingest_document`, and inherits the identity gate, the durable cursor, the once-per-message wake, and the reply path unchanged.
 Nothing below the seam reads the token, the API URL, or any other Slack HTTP detail.
 
@@ -601,11 +628,13 @@ FMS_CAPTAIN_USER=       # Slack user id of the captain; the only author the rela
 FMS_API_URL=https://slack.com/api   # optional Slack Web API override, mainly for local testing
 FMS_ENV_FILE=           # optional alternate .env file for direct Slack client invocations; bootstrap still checks $FM_HOME/.env
 FMS_DRY_RUN=            # truthy previews Slack replies to state/slack-outbox/ without posting or requiring a token
-FMS_HISTORY_LIMIT=200   # messages requested per conversations.history page; values below 1 reset to 200, values above 1000 clamp to 1000
+FMS_HISTORY_LIMIT=200   # messages requested per conversations.history page, and per watched-thread conversations.replies request; values below 1 reset to 200, values above 1000 clamp to 1000
 FMS_HISTORY_MAX_PAGES=5 # history pages one poll may walk backwards; values below 1 reset to 5, values above 20 clamp to 20
-FMS_FETCH_BUDGET=20     # seconds one history poll may spend walking back through unread pages; values below 5 reset to 20, values above 20 clamp to 20
+FMS_FETCH_BUDGET=20     # seconds one poll may spend on ALL its requests, the history walk and every watched thread together; values below 5 reset to 20, values above 20 clamp to 20
 FMS_REPLY_MAX_CHARS=3800   # Slack reply per-message split budget; values below 50 clamp to 50, values above 4000 reset to 3800
 FMS_THREAD_MAX=10       # maximum messages in one auto-split in-thread reply
+FMS_THREAD_WATCH_SECS=86400   # rolling window a replied-in thread stays polled for in-thread captain answers; values below 300 reset to 86400, values above 604800 clamp to 604800
+FMS_THREAD_WATCH_MAX=20 # ceiling on watched threads, retiring the least recently active beyond it; values below 1 reset to 20, values above 100 clamp to 100
 FM_LOCK_STALE_AFTER=2   # seconds before dead-pid lock records can be reclaimed; mid-acquire locks keep at least 2s grace
 FM_GUARD_GRACE=300      # seconds before guard warnings, arm health checks, and the primary turn-end guard treat a watcher beacon as stale
 FM_CLAUDE_AUTOARM_ATTEMPTS=2   # bounded Stop-owned arm attempts per Claude auto-arm cycle; accepted values are 1, 2, or 3
