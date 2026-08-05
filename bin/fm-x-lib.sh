@@ -6,6 +6,15 @@
 # Until then polling is a hard no-op; replies can still run in FMX_DRY_RUN
 # preview mode without a token.
 #
+# The fmx_ prefix is historical: the private-artifact publication primitives
+# (fmx_single_link_file_valid, fmx_private_artifact_*) and fmx_split_thread are
+# transport-agnostic and are also relied on by bin/fm-slack-lib.sh, which shares
+# no relay code path, credential, or wire protocol with X mode. Changing their
+# contracts changes the direct Slack relay's security-critical writes too.
+# fmx_env_get in particular is X mode's own reader and deliberately keeps
+# everything after "=", because a pairing token may legitimately contain "#";
+# fm-slack-lib.sh defines its own stricter fms_env_get rather than widen it.
+#
 # This file is sourced, never executed. It defines:
 #   fmx_env_get <key> <file>   - read one KEY=VALUE from a .env-style file
 #   fmx_load_config            - resolve FMX_TOKEN, FMX_RELAY, FMX_DRY, FMX_MAX,

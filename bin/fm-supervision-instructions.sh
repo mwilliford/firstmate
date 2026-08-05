@@ -199,9 +199,12 @@ else
   printf '%s\n' '- Away mode: inactive.'
 fi
 if [ "$X_MODE" -eq 1 ]; then
-  printf '%s%s%s\n' '- X mode: active; source ' "$x_mode_env" ' before launching any watcher process so the 30s cadence is inherited.'
+  # The cadence artifact is shared by the X-mode and Slack relays, so the label
+  # names the cadence rather than one relay: on a Slack-only home "X mode:
+  # active" would be flatly untrue.
+  printf '%s%s%s\n' '- Relay cadence: active; source ' "$x_mode_env" ' before launching any watcher process so the 30s cadence is inherited.'
 else
-  printf '%s\n' '- X mode: inactive; use the default watcher cadence.'
+  printf '%s\n' '- Relay cadence: inactive; use the default watcher cadence.'
 fi
 ordinary_wake_line
 printf '\n'

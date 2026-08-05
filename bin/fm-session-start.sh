@@ -442,7 +442,7 @@ EOF
 elif [ -f "$CONFIG/x-mode.env" ]; then
   cat <<EOF
 Follow the supervision operating instructions block above for harness '$PRIMARY_HARNESS'.
-X mode is active, so the emitted block's cadence instruction applies.
+Relay cadence is active, so the emitted block's cadence instruction applies.
 This script never starts supervision itself.
 
 EOF

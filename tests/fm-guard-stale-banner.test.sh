@@ -129,7 +129,7 @@ test_x_mode_without_live_watcher_stays_alarm() {
   rm -f "$home/state/task.meta"
   : > "$home/state/x-watch.check.sh"
   out=$(run_guard_case "$dir")
-  assert_contains "$out" "X-mode relay polling needs supervision" "X-mode-only need must remain guarded"
+  assert_contains "$out" "Relay polling needs supervision" "X-mode-only need must remain guarded"
   pass "fm-guard stale banner: X-mode polling without a live watcher remains unhealthy"
 }
 
