@@ -218,8 +218,9 @@ An explicit `session:window` target has no meta, so its harness is unknown and t
 This is why the validation trigger (`$no-mistakes`) to a codex crew now lands on the first Enter instead of biting the popup.
 
 Directory trust dialog on first run per repo root: "Do you trust the contents of this directory?"
-`fm-spawn` closes this one itself with a session-scoped per-launch trust override for exactly the repository being worked in, so a firstmate-launched codex should not show it; seeing it is a signal the override stopped working, not a dialog to accept and forget.
-Accept with Enter to unblock the crewmate, then refresh `docs/verification/harness-launch-gates.md`.
+`fm-spawn` closes this one itself with a session-scoped per-launch trust override for exactly the repository being worked in, so a firstmate-launched codex should not show it.
+The one expected exception is a spawn that printed a `warning:` naming the worktree and this dialog, which means no repository root resolved for it and the launch deliberately carried no grant; there, accept with Enter once.
+Otherwise the dialog is a signal the override stopped working, not a dialog to accept and forget: accept with Enter to unblock the crewmate, then refresh `docs/verification/harness-launch-gates.md`.
 Hook review ("Hooks need review") is a separate, content-keyed gate that firstmate deliberately does not bypass; accept it once from the captain's own session.
 
 Resume after exit with `codex resume <session-id>`.

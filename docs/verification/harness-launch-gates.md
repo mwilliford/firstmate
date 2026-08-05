@@ -25,8 +25,8 @@ The live guard names an absent harness explicitly and refuses to report a pass w
 
 A scout's only deliverable is `data/<task-id>/report.md` in the firstmate home, outside its worktree.
 
-`--dangerously-skip-permissions` does suppress that write on 2.1.222, so the gate is not reproducible while bypass mode is in force.
-It is reproducible the moment bypass mode is not the effective mode, which is what firstmate must survive: the flag is a per-launch request, and an organization policy, a future release, or a mode change can leave it unavailable.
+The write is not reproducible as a prompt on 2.1.222 while bypass mode is in force on this host, across four launch geometries, but the flag is not what is masking it: the operator's own `~/.claude/settings.json` carries a blanket user-level Read/Edit/Write allow that covers the path already.
+It is reproducible the moment neither of those is in force, which is what firstmate must survive: both are ambient operator state, and an organization policy, a future release, a mode change, or a different host can leave either unavailable.
 The scoped authorization is therefore what carries the guarantee, and the check below measures it with the operator's user-level settings excluded so no broad user allow rule can mask the result.
 
 Verified 2026-08-05 against claude 2.1.222 (Claude Code), in a linked git worktree, writing into a task data directory in a different repository.
