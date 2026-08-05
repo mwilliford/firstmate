@@ -1042,17 +1042,36 @@ json_escape() {
 
 # Per-launch codex directory-trust override for exactly one repository root.
 # codex trusts by REPOSITORY ROOT rather than by working directory, so the root
-# comes from git's own worktree list (its first entry is the main worktree) and is
-# never guessed from the task worktree path. Prints nothing when the root cannot be
-# resolved or cannot be expressed as a TOML basic string; that leaves the launch
-# exactly as it is today rather than shipping config codex would reject.
+# comes from git's own worktree list and is never guessed from the task worktree
+# path. The list is a sequence of blank-line-separated records, and a bare
+# repository appears as a `worktree <dir>` line carrying a `bare` marker in the
+# same record, so the first NON-bare record is the first real checkout - taking
+# the first record outright would key the grant on a .git directory that codex
+# never resolves to. Prints nothing when no root resolves or the root cannot be
+# expressed as a TOML basic string; that leaves the launch exactly as it is today
+# rather than shipping config codex would reject, and says so on stderr so the
+# resulting dialog is explained rather than mysterious.
 codex_trust_flag() {  # <worktree>
   local wt=$1 root
-  root=$(git -C "$wt" worktree list --porcelain 2>/dev/null \
-    | awk '/^worktree /{print substr($0, 10); exit}') || return 0
-  [ -n "$root" ] || return 0
-  root=$(cd "$root" 2>/dev/null && pwd -P) || return 0
-  case "$root" in *'"'*|*\\*) return 0 ;; esac
+  root=$(git -C "$wt" worktree list --porcelain 2>/dev/null | awk '
+    /^worktree /{ path = substr($0, 10); bare = 0; next }
+    $0 == "bare" { bare = 1; next }
+    $0 == "" { if (path != "" && bare == 0) { print path; path = ""; exit } path = ""; bare = 0; next }
+    END { if (path != "" && bare == 0) print path }
+  ') || root=
+  if [ -n "$root" ]; then
+    root=$(cd "$root" 2>/dev/null && pwd -P) || root=
+  fi
+  if [ -z "$root" ]; then
+    echo "warning: no git repository root resolves for $wt, so this codex launch carries no directory-trust grant; codex may show its \"Do you trust the contents of this directory?\" dialog once and it will need accepting" >&2
+    return 0
+  fi
+  case "$root" in
+    *'"'*|*\\*)
+      echo "warning: repository root $root for $wt cannot be expressed as a TOML basic string, so this codex launch carries no directory-trust grant; codex may show its \"Do you trust the contents of this directory?\" dialog once and it will need accepting" >&2
+      return 0
+      ;;
+  esac
   printf -- '-c %s ' "$(shell_quote "projects={\"$root\"={trust_level=\"trusted\"}}")"
 }
 
@@ -1274,6 +1293,11 @@ fi
 
 BRIEF_DIR_REAL=$(cd "$(dirname "$BRIEF")" && pwd -P)
 BRIEF_REAL="$BRIEF_DIR_REAL/$(basename "$BRIEF")"
+# The logical spelling of that same directory, i.e. the one the brief itself hands
+# the worker. It differs from the physical form whenever FM_HOME or
+# FM_DATA_OVERRIDE carries a symlinked component, because resolve_directory_input
+# passes an absolute input through untouched.
+BRIEF_DIR_LOGICAL=$(dirname "$BRIEF")
 
 # PROJ_ABS can still carry a symlinked path component (e.g. macOS's /tmp ->
 # /private/tmp) when it came from the ship/scout branch's logical `pwd` above.
@@ -1856,13 +1880,30 @@ if [ "$KIND" != secondmate ]; then
       # --dangerously-skip-permissions on every version or configuration
       # (docs/verification/harness-launch-gates.md). additionalDirectories moves
       # the boundary and the allow rules answer the permission gate; both name
-      # BRIEF_DIR_REAL and nothing else, so no other task's material, no other
-      # part of data/, and no fleet state under state/ is reachable through them.
+      # that one task directory and nothing else, so no other task's material, no
+      # other part of data/, and no fleet state under state/ is reachable through
+      # them. Claude matches these by path string, and the brief hands the worker
+      # the LOGICAL spelling while BRIEF_DIR_REAL is the physical one, so when the
+      # two differ both spellings of that same single directory are authorized -
+      # a second name for the same directory, not a wider grant.
       # Absolute permission-rule paths take claude's double-slash form.
-      j_taskdir=$(json_escape "$BRIEF_DIR_REAL")
-      j_taskglob=$(json_escape "//${BRIEF_DIR_REAL#/}/**")
+      claude_allow=
+      claude_dirs=
+      claude_taskdirs="$BRIEF_DIR_REAL"
+      if [ "$BRIEF_DIR_LOGICAL" != "$BRIEF_DIR_REAL" ]; then
+        claude_taskdirs="$BRIEF_DIR_REAL"$'\n'"$BRIEF_DIR_LOGICAL"
+      fi
+      while IFS= read -r taskdir; do
+        case "$taskdir" in /*) : ;; *) continue ;; esac
+        j_taskdir=$(json_escape "$taskdir")
+        j_taskglob=$(json_escape "//${taskdir#/}/**")
+        claude_allow="${claude_allow:+$claude_allow,}\"Read($j_taskglob)\",\"Edit($j_taskglob)\",\"Write($j_taskglob)\""
+        claude_dirs="${claude_dirs:+$claude_dirs,}\"$j_taskdir\""
+      done <<EOF
+$claude_taskdirs
+EOF
       cat > "$WT/.claude/settings.local.json" <<EOF
-{"permissions":{"allow":["Read($j_taskglob)","Edit($j_taskglob)","Write($j_taskglob)"],"additionalDirectories":["$j_taskdir"]},"hooks":{"UserPromptSubmit":[{"hooks":[{"type":"command","command":"$j_submit"}]}],"Stop":[{"hooks":[{"type":"command","command":"$j_stop"}]}],"StopFailure":[{"hooks":[{"type":"command","command":"$j_stopfail"}]}],"SessionEnd":[{"hooks":[{"type":"command","command":"$j_sessionend"}]}]}}
+{"permissions":{"allow":[$claude_allow],"additionalDirectories":[$claude_dirs]},"hooks":{"UserPromptSubmit":[{"hooks":[{"type":"command","command":"$j_submit"}]}],"Stop":[{"hooks":[{"type":"command","command":"$j_stop"}]}],"StopFailure":[{"hooks":[{"type":"command","command":"$j_stopfail"}]}],"SessionEnd":[{"hooks":[{"type":"command","command":"$j_sessionend"}]}]}}
 EOF
       exclude_path '.claude/settings.local.json'
       ;;

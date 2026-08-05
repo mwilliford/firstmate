@@ -103,6 +103,19 @@ real_path() {
   (cd "$1" && pwd -P)
 }
 
+# How many spellings of one task directory the settings file must carry: the
+# physically-resolved one always, plus the logical one the brief hands the worker
+# whenever a symlinked path component makes the two differ (macOS resolves both
+# /tmp and /var, so which case a host lands in is not a constant).
+task_dir_spellings() {  # <logical-data-dir> <task-id>
+  local data=$1 id=$2
+  if [ "$data/$id" = "$(real_path "$data")/$id" ]; then
+    printf '1\n'
+  else
+    printf '2\n'
+  fi
+}
+
 # Every path a settings file authorizes, one per line: the additionalDirectories
 # entries plus the directory prefix of each permission rule.
 authorized_paths() {  # <settings-file>
@@ -113,7 +126,7 @@ authorized_paths() {  # <settings-file>
 }
 
 test_claude_preauthorizes_only_this_tasks_own_data_directory() {
-  local rec id=gate-cl-1 out settings taskdir p count
+  local rec id=gate-cl-1 out settings taskdir p count spellings
   rec=$(make_spawn_case claude-scope claude "$id" gate-cl-1-sibling)
   read_case_record "$rec"
 
@@ -125,23 +138,27 @@ test_claude_preauthorizes_only_this_tasks_own_data_directory() {
   jq -e . "$settings" >/dev/null || fail "claude settings file is not valid JSON"
 
   taskdir="$(real_path "$HOME_DIR/data")/$id"
-  [ "$(jq -r '.permissions.additionalDirectories | length' "$settings")" = 1 ] \
-    || fail "expected exactly one additional directory"
-  [ "$(jq -r '.permissions.additionalDirectories[0]' "$settings")" = "$taskdir" ] \
-    || fail "additional directory is not this task's own data directory"
+  spellings=$(task_dir_spellings "$HOME_DIR/data" "$id")
+  [ "$(jq -r '.permissions.additionalDirectories | length' "$settings")" = "$spellings" ] \
+    || fail "expected $spellings additional directory entry/entries"
+  jq -e --arg d "$taskdir" '.permissions.additionalDirectories | index($d)' "$settings" >/dev/null \
+    || fail "additional directories do not name this task's own data directory"
 
   # Read, Edit, and Write together are what a report costs: create it, then keep
   # editing the same file. A missing Edit rule is the observed repeat-prompt.
   count=$(jq -r '[.permissions.allow[] | select(startswith("Read(") or startswith("Edit(") or startswith("Write("))] | length' "$settings")
-  [ "$count" = 3 ] || fail "expected Read, Edit, and Write rules, got $count"
+  [ "$count" = "$((spellings * 3))" ] || fail "expected Read, Edit, and Write rules per spelling, got $count"
 
   # The scope proof: nothing authorized may reach outside this task's directory,
   # so no sibling task's material, no other part of data/, and no fleet state.
-  # Count first, so the loop below can never pass by inspecting nothing.
+  # Resolving each authorized path physically makes the proof independent of which
+  # spelling it was written in. Count first, so the loop below can never pass by
+  # inspecting nothing.
   count=$(authorized_paths "$settings" | grep -c .)
-  [ "$count" = 4 ] || fail "expected 4 authorized paths to inspect, got $count"
+  [ "$count" = "$((spellings * 4))" ] || fail "expected $((spellings * 4)) authorized paths to inspect, got $count"
   while IFS= read -r p; do
     [ -n "$p" ] || continue
+    p=$(real_path "$p" 2>/dev/null || printf '%s\n' "$p")
     case "$p" in
       "$taskdir"|"$taskdir"/*) : ;;
       *) fail "authorization escapes this task's directory: '$p'" ;;
@@ -150,6 +167,57 @@ test_claude_preauthorizes_only_this_tasks_own_data_directory() {
 $(authorized_paths "$settings")
 EOF
   pass "claude pre-authorizes this task's own data directory and nothing wider"
+}
+
+test_claude_authorizes_both_spellings_of_one_task_directory() {
+  local rec id=gate-cl-5 sibling=gate-cl-5-sibling out settings link logical physical p count
+  rec=$(make_spawn_case claude-symlinked-data claude "$id" "$sibling")
+  read_case_record "$rec"
+
+  # A symlinked path component is what makes the logical path the brief hands the
+  # worker ($DATA/<task-id>) differ from the physically-resolved one; claude
+  # matches its rules by path string, so only authorizing one spelling leaves the
+  # write the worker actually attempts ungranted.
+  link="$CASE_DIR/home-link"
+  ln -s "$HOME_DIR" "$link" || fail "could not build the symlinked home fixture"
+  logical="$link/data/$id"
+  physical="$(real_path "$HOME_DIR/data")/$id"
+  [ "$logical" != "$physical" ] || fail "fixture did not produce two distinct spellings"
+
+  out=$(run_scout_spawn "$link" "$WT_DIR" "$FAKEBIN_DIR" "$LAUNCH_LOG" "$id" "$PROJ_DIR")
+  expect_code 0 $? "claude scout spawn through a symlinked home should succeed: $out"
+
+  settings="$WT_DIR/.claude/settings.local.json"
+  assert_present "$settings" "claude spawn did not write the worktree settings file"
+  jq -e . "$settings" >/dev/null || fail "claude settings file is not valid JSON"
+
+  jq -e --arg d "$physical" '.permissions.additionalDirectories | index($d)' "$settings" >/dev/null \
+    || fail "the physical spelling of the task directory is not authorized"
+  jq -e --arg d "$logical" '.permissions.additionalDirectories | index($d)' "$settings" >/dev/null \
+    || fail "the logical spelling the brief hands the worker is not authorized"
+  jq -e --arg g "Write(//${physical#/}/**)" '.permissions.allow | index($g)' "$settings" >/dev/null \
+    || fail "no Write rule for the physical spelling"
+  jq -e --arg g "Write(//${logical#/}/**)" '.permissions.allow | index($g)' "$settings" >/dev/null \
+    || fail "no Write rule for the logical spelling"
+
+  # Two spellings of one directory is not a wider grant: every authorized path
+  # must still resolve inside that single task directory, and the sibling task
+  # must stay unreachable through either name.
+  count=$(authorized_paths "$settings" | grep -c .)
+  [ "$count" = 8 ] || fail "expected 8 authorized paths to inspect, got $count"
+  while IFS= read -r p; do
+    [ -n "$p" ] || continue
+    p=$(real_path "$p" 2>/dev/null || printf '%s\n' "$p")
+    case "$p" in
+      "$physical"|"$physical"/*) : ;;
+      *) fail "authorization escapes this task's directory: '$p'" ;;
+    esac
+  done <<EOF
+$(authorized_paths "$settings")
+EOF
+  assert_not_contains "$(cat "$settings")" "$sibling" \
+    "a sibling task's directory must stay unreachable through either spelling"
+  pass "both spellings of the one task directory are authorized and nothing wider"
 }
 
 test_claude_preauthorization_keeps_the_busy_state_hooks() {
@@ -184,7 +252,7 @@ test_claude_preauthorization_converges_on_respawn() {
   second=$(jq -cS .permissions "$settings")
 
   [ "$first" = "$second" ] || fail "respawn changed the authorization"$'\n'"first:  $first"$'\n'"second: $second"
-  [ "$(jq -r '.permissions.allow | length' "$settings")" = 3 ] \
+  [ "$(jq -r '.permissions.allow | length' "$settings")" = "$(( $(task_dir_spellings "$HOME_DIR/data" "$id") * 3 ))" ] \
     || fail "respawn accumulated duplicate permission rules"
   pass "a respawn into the same worktree converges on the same authorization"
 }
@@ -235,6 +303,39 @@ test_codex_ship_launch_keeps_its_turn_end_notification() {
   pass "the trust override composes with codex's existing launch wiring"
 }
 
+# A bare-repo-backed layout: the repository itself is bare and every checkout is a
+# linked worktree, which is how firstmate's own gate worktrees are laid out.
+make_bare_backed_worktree() {  # <case-dir> <worktree> -> prints the bare dir
+  local case_dir=$1 wt=$2 seed bare
+  seed="$case_dir/bare-seed"
+  bare="$case_dir/bare.git"
+  fm_git_init_commit "$seed"
+  git clone --quiet --bare "$seed" "$bare"
+  git -C "$bare" worktree add --quiet -b bare-task "$wt"
+  printf '%s\n' "$bare"
+}
+
+test_codex_trusts_the_real_checkout_of_a_bare_backed_layout() {
+  local rec id=gate-cx-4 out launch bare wt
+  rec=$(make_spawn_case codex-bare-root codex "$id")
+  read_case_record "$rec"
+  wt="$CASE_DIR/bare-wt"
+  bare=$(make_bare_backed_worktree "$CASE_DIR" "$wt")
+
+  out=$(run_scout_spawn "$HOME_DIR" "$wt" "$FAKEBIN_DIR" "$LAUNCH_LOG" "$id" "$PROJ_DIR")
+  expect_code 0 $? "codex scout spawn into a bare-backed worktree should succeed: $out"
+
+  launch=$(cat "$LAUNCH_LOG")
+  # git lists the bare repository FIRST, so taking the first record outright keys
+  # the grant on a .git directory codex never resolves to - the grant is then
+  # meaningless and the trust dialog still stalls the crewmate.
+  assert_not_contains "$launch" "\"$(real_path "$bare")\"={trust_level" \
+    "codex trust must never key on the bare repository directory"
+  assert_contains "$launch" "projects={\"$(real_path "$wt")\"={trust_level=\"trusted\"}}" \
+    "codex launch did not pre-trust the real checkout of a bare-backed layout"
+  pass "codex pre-trusts the real checkout, never the bare repository directory"
+}
+
 test_codex_launch_without_a_repository_root_stays_unchanged() {
   local rec id=gate-cx-3 sm out launch
   rec=$(make_spawn_case codex-no-repo codex "$id")
@@ -245,23 +346,32 @@ test_codex_launch_without_a_repository_root_stays_unchanged() {
   printf '%s\n' "$id" > "$sm/.fm-secondmate-home"
   printf 'charter for %s\n' "$id" > "$sm/data/charter.md"
 
-  # A secondmate home is not a git repository, so no repository root resolves.
-  # The launch must degrade to exactly today's command rather than emit config
-  # codex would reject.
+  # This home was made by hand rather than cloned, so it is not a git repository
+  # and no repository root resolves. The launch must degrade to exactly today's
+  # command rather than emit config codex would reject.
   out=$(run_spawn "$HOME_DIR" "$WT_DIR" "$FAKEBIN_DIR" "$LAUNCH_LOG" "$id" "$sm" --secondmate)
   expect_code 0 $? "codex secondmate spawn should succeed: $out"
   launch=$(cat "$LAUNCH_LOG")
   assert_not_contains "$launch" "trust_level" "no repository root resolves, so no trust override belongs on the launch"
   assert_not_contains "$launch" "__CODEXTRUST__" "an unreplaced placeholder reached the launch"
   assert_contains "$launch" "--dangerously-bypass-approvals-and-sandbox" "the codex launch itself was damaged"
-  pass "an unresolvable repository root leaves the codex launch exactly as it was"
+
+  # Degrading is allowed; degrading SILENTLY is not, because the operator then
+  # meets an unexplained dialog on a launch meant to run unattended.
+  assert_contains "$out" "warning:" "the degrade must announce itself"
+  assert_contains "$out" "$(real_path "$sm")" "the warning must name the worktree it could not resolve a root for"
+  assert_contains "$out" "Do you trust the contents of this directory?" \
+    "the warning must name the dialog the operator will have to accept"
+  pass "an unresolvable repository root leaves the codex launch as it was and says so"
 }
 
 test_claude_preauthorizes_only_this_tasks_own_data_directory
+test_claude_authorizes_both_spellings_of_one_task_directory
 test_claude_preauthorization_keeps_the_busy_state_hooks
 test_claude_preauthorization_converges_on_respawn
 test_claude_launch_carries_no_codex_trust_override
 test_codex_launch_trusts_the_repository_root_not_the_task_worktree
+test_codex_trusts_the_real_checkout_of_a_bare_backed_layout
 test_codex_ship_launch_keeps_its_turn_end_notification
 test_codex_launch_without_a_repository_root_stays_unchanged
 

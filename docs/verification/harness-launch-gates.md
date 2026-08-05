@@ -58,6 +58,11 @@ Two properties of the syntax are load-bearing.
 An absolute path in a permission rule takes the double-slash form, so `/x/y` is written `//x/y`.
 `additionalDirectories` moves the workspace boundary and the `allow` rules answer the permission gate; the allow rules alone were sufficient for the write on this version, and both are kept because they close different gates and name the same single directory.
 
+Claude matches these rules by path string, so the spelling matters.
+The measurement above used the physically-resolved path on both sides, but the brief hands the worker the logical `$DATA/<task-id>` path, and the two diverge whenever `FM_HOME` or `FM_DATA_OVERRIDE` carries a symlinked component.
+`bin/fm-spawn.sh` therefore emits the rules and the `additionalDirectories` entry for both spellings when they differ, and one set when they are identical.
+Both spellings name the same single directory, so the scope below is unchanged; `tests/fm-spawn-launch-gates.test.sh` pins that by resolving every authorized path and requiring it to land inside that one task directory.
+
 Scope, same version and fixture: a write to the sibling `<home>/data/other-task/` was refused with `"permission_denials": ["Write"]` and created nothing.
 The grant reaches this task's directory and no other part of `data/`, no backlog, and no `state/`.
 
@@ -90,6 +95,24 @@ codex --dangerously-bypass-approvals-and-sandbox \
 The dotted form `-c 'projects."<path>".trust_level="trusted"'` does **not** work - a path is not a dotted key path - and the launch still stopped on the dialog.
 The whole-table form above launched straight into the session with no dialog.
 Codex resolves trust to the repository root, not the working directory (`Note: You're in a subdirectory of a Git project. Trusting will apply to the repository root: <root>`), so `codex_trust_flag` reads the root from git's own worktree list rather than passing the task worktree.
+That list is a sequence of blank-line-separated records, and in a bare-repo-backed layout the first record is the bare repository itself, carrying a `bare` marker:
+
+```console
+$ git worktree list --porcelain
+worktree /Users/<user>/.no-mistakes/repos/4e714ef1f014.git
+bare
+
+worktree /Users/<user>/.no-mistakes/worktrees/4e714ef1f014/01KZ8F46RG1G2C0825J8HGRJRX
+HEAD 92223970b3c30ae0fd3a691e4c5d647365cd632a
+detached
+```
+
+Verified 2026-08-05 in this checkout, which is exactly that layout.
+So `codex_trust_flag` takes the first record NOT marked `bare`; taking the first record outright would key the grant on a `.git` directory codex never resolves to, leaving the dialog to stall the crewmate behind a meaningless grant.
+
+When no root resolves, or the root cannot be expressed as a TOML basic string, the launch command stays exactly as it is today and `fm-spawn` writes a one-line `warning:` to stderr naming the worktree and the dialog the operator will have to accept once.
+A hand-made firstmate home that was never cloned is the case that reaches this, since `verify_firstmate_home` requires `AGENTS.md` and `bin/` but never git.
+Widening the key to the working directory in that case was considered and rejected: the trust key stays repository-scoped.
 
 The override is session-scoped: after a launch carrying it, `~/.codex/config.toml` contained no entry for the scratch repository.
 Its grant is also strictly narrower than what the launch already carries, since the same command runs unsandboxed with all approvals bypassed in that repository.
