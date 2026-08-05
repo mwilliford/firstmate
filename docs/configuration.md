@@ -456,7 +456,7 @@ It writes `state/slack-watch.check.sh`, an ordinary single-link mode-`0700` byte
 The watcher then runs only a hash-validated private snapshot of those exact bytes, through the same registered custom-check path any other intentional check uses; an unbound shim is reported as a rejected unauthenticated check instead of being executed, so bootstrap removes a shim it cannot bind rather than leaving it armed.
 Bootstrap also arms `config/x-mode.env`, the shared 30-second watcher cadence whose contract the X mode section above owns; both relays need the same fast cycle, so it is armed when either is on and removed only when neither is.
 When the keys are removed or empty, the next locked bootstrap step removes the shim and its binding.
-The delivery cursor and any stored messages are deliberately left in place, so re-opting in resumes from where the relay stopped rather than replaying the channel.
+The relay's own bookkeeping under `state/slack-relay/` and any stored messages are deliberately left in place, so re-opting in resumes from where the relay stopped rather than replaying the channel.
 Steady-state off is silent and writes nothing.
 A Slack-only home still needs the live supervision cycle, because the poll runs on the watcher's check sweep rather than on a process of its own.
 
@@ -464,10 +464,12 @@ A Slack-only home still needs the live supervision cycle, because the poll runs 
 
 `bin/fm-slack-poll.sh` calls `conversations.history` for `FMS_CHANNEL` with `Authorization: Bearer <FMS_BOT_TOKEN>`, sent from a private file so the token never appears in the process arguments.
 Slack answers an application-level failure with HTTP 200 and `ok:false`, so the response envelope is authoritative rather than the status code.
-`state/slack-cursor` records the newest timestamp already accounted for, which is what makes delivery exactly-once: a restart never replays the channel, and an ignored message still clears the cursor so it is not re-read forever.
+`state/slack-relay/cursor` records the newest timestamp already accounted for, which is what makes delivery exactly-once: a restart never replays the channel, and an ignored message still clears the cursor so it is not re-read forever.
+The cursor and the relay's diagnostic dedupe markers live together in the relay-owned `state/slack-relay/` directory, which the relay creates at mode `0700` on first use, because each is a private artifact and a private artifact's containing directory must be `0700`; `state/` itself is created at the ambient umask and is not.
 The first poll after activation adopts the channel's current position and delivers nothing, so opting in never replays existing history.
 Each new eligible message is stored at `state/slack-inbox/<ts>.json` and wakes firstmate once with `slack-message <ts>`, or `slack-message <ts> +<n> more` when several arrived in the same cycle; the wake stays one bounded line regardless of how many messages landed.
 `FMS_HISTORY_LIMIT`, `FMS_HISTORY_MAX_PAGES`, and `FMS_FETCH_BUDGET` bound how far one poll walks backwards through unread history, in messages, pages, and elapsed seconds; the time budget keeps the whole walk inside `FM_CHECK_TIMEOUT` so a check can never be killed mid-write and starve the supervision loop.
+`FMS_FETCH_BUDGET` is clamped to 5-25 seconds for that reason: a value above the watcher's 30s `FM_CHECK_TIMEOUT` would cause the exact mid-write kill the budget exists to prevent, so it is capped rather than honoured.
 When more history remains than those budgets allow, the newest messages are still delivered and the skipped tail is reported once rather than dropped silently.
 Auth, dependency, and configuration failures are reported once as `slack-mode-error ...` and stay quiet until the condition changes or clears.
 
@@ -599,7 +601,7 @@ FMS_ENV_FILE=           # optional alternate .env file for direct Slack client i
 FMS_DRY_RUN=            # truthy previews Slack replies to state/slack-outbox/ without posting or requiring a token
 FMS_HISTORY_LIMIT=200   # messages requested per conversations.history page; clamped to 1-1000
 FMS_HISTORY_MAX_PAGES=5 # history pages one poll may walk backwards; clamped to 1-20
-FMS_FETCH_BUDGET=20     # seconds one history poll may spend walking back through unread pages; values below 5 reset to 20
+FMS_FETCH_BUDGET=20     # seconds one history poll may spend walking back through unread pages; values below 5 reset to 20, values above 25 clamp to 25
 FMS_REPLY_MAX_CHARS=3800   # Slack reply per-message split budget; values below 50 clamp to 50, values above 4000 reset to 3800
 FMS_THREAD_MAX=10       # maximum messages in one auto-split in-thread reply
 FM_LOCK_STALE_AFTER=2   # seconds before dead-pid lock records can be reclaimed; mid-acquire locks keep at least 2s grace

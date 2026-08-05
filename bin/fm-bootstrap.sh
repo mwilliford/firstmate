@@ -864,7 +864,14 @@ x_mode_setup() {
     # actually removed something.
     if x_mode_stale_artifacts_present; then
       if x_mode_remove_artifacts; then
-        echo "FMX: X mode off - removed relay poll shim and 30s cadence; default cadence applies on the next supervision cycle; $(relay_supervision_repair_line)"
+        # Name only what was actually removed. When the Slack relay still holds
+        # the shared cadence, claiming its removal and a return to the default
+        # cadence would be untrue on exactly the home that keeps the 30s cycle.
+        if slack_relay_configured; then
+          echo "FMX: X mode off - removed relay poll shim; the Slack relay still holds the 30s cadence; $(relay_supervision_repair_line)"
+        else
+          echo "FMX: X mode off - removed relay poll shim and 30s cadence; default cadence applies on the next supervision cycle; $(relay_supervision_repair_line)"
+        fi
       else
         echo "FMX: X mode off - failed to remove relay poll shim or 30s cadence"
       fi

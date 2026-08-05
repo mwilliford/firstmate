@@ -17,7 +17,8 @@
 # This file is sourced, never executed. It defines:
 #   fms_load_config              - resolve FMS_TOKEN, FMS_CHANNEL, FMS_CAPTAIN,
 #                                  FMS_API, FMS_DRY, FMS_LIMIT, FMS_PAGES,
-#                                  FMS_MAX, FMS_THREAD_MAX (env wins over .env)
+#                                  FMS_BUDGET, FMS_MAX, FMS_THREAD_MAX
+#                                  (env wins over .env)
 #   fms_active                   - 0 when this home has opted in
 #   fms_channel_id_valid <id>    - Slack conversation-id shape gate
 #   fms_user_id_valid <id>       - Slack user-id shape gate
@@ -65,10 +66,20 @@
 
 # These name generated state; the outbox name is read by fm-slack-reply.sh after
 # sourcing, which shellcheck cannot see from here.
+#
+# state/slack-relay/ holds the relay's own private bookkeeping - the delivery
+# cursor and the deduplicated diagnostic markers. It is a relay-owned directory
+# rather than a set of files directly under state/ because every one of these
+# writes goes through fmx_private_artifact_publish_stdin, which requires its
+# containing directory to be mode 0700; state/ itself is created at the ambient
+# umask and is 0755 on a normal home, so a write landing there would fail. Like
+# state/slack-inbox and state/slack-outbox, this directory is created at 0700 by
+# fmx_private_artifact_dir_prepare under umask 077.
 FM_SLACK_INBOX_DIRNAME=slack-inbox
 # shellcheck disable=SC2034
 FM_SLACK_OUTBOX_DIRNAME=slack-outbox
-FM_SLACK_CURSOR_BASENAME=slack-cursor
+FM_SLACK_RELAY_DIRNAME=slack-relay
+FM_SLACK_CURSOR_BASENAME=cursor
 
 # Read one KEY from a .env-style file the way a shell would read the same line:
 # last assignment wins, a leading "export " and surrounding whitespace are
@@ -158,6 +169,17 @@ fms_load_config() {
   [ "$raw" -ge 1 ] 2>/dev/null || raw=5
   [ "$raw" -le 20 ] 2>/dev/null || raw=20
   FMS_PAGES=$raw
+
+  # Elapsed seconds one backward history walk may spend. Clamped below the
+  # watcher's 30s FM_CHECK_TIMEOUT: a walk allowed to outrun that timeout is
+  # killed mid-write and starves the supervision loop, which is the exact
+  # failure this budget exists to prevent, so an over-large value is capped
+  # rather than honoured.
+  if [ -n "${FMS_FETCH_BUDGET+x}" ]; then raw=${FMS_FETCH_BUDGET-}; else raw=$(fms_env_get FMS_FETCH_BUDGET "$env_file"); fi
+  case "$raw" in ''|*[!0-9]*) raw=20 ;; esac
+  [ "$raw" -ge 5 ] 2>/dev/null || raw=20
+  [ "$raw" -le 25 ] 2>/dev/null || raw=25
+  FMS_BUDGET=$raw
 
   # Per-message reply budget and the cap on one auto-split in-thread reply.
   if [ -n "${FMS_REPLY_MAX_CHARS+x}" ]; then raw=${FMS_REPLY_MAX_CHARS-}; else raw=$(fms_env_get FMS_REPLY_MAX_CHARS "$env_file"); fi
@@ -250,7 +272,7 @@ fms_auth_header_file() {
   printf '%s\n' "$file"
 }
 
-# --- durable delivery cursor (state/slack-cursor) ---------------------------
+# --- durable delivery cursor (state/slack-relay/cursor) ---------------------
 #
 # The cursor is the timestamp of the newest message this home has already
 # accounted for. It is what makes delivery exactly-once across restarts: a
@@ -259,7 +281,7 @@ fms_auth_header_file() {
 
 fms_cursor_read() {
   local state=$1 value
-  value=$(cat "$state/$FM_SLACK_CURSOR_BASENAME" 2>/dev/null) || return 0
+  value=$(cat "$state/$FM_SLACK_RELAY_DIRNAME/$FM_SLACK_CURSOR_BASENAME" 2>/dev/null) || return 0
   value=${value%%[[:space:]]*}
   fms_ts_valid "$value" || return 0
   printf '%s' "$value"
@@ -268,30 +290,35 @@ fms_cursor_read() {
 fms_cursor_write() {
   local state=$1 ts=$2
   fms_ts_valid "$ts" || return 1
-  printf '%s\n' "$ts" | fmx_private_artifact_publish_stdin "$state" "$FM_SLACK_CURSOR_BASENAME" 600
+  printf '%s\n' "$ts" \
+    | fmx_private_artifact_publish_stdin "$state/$FM_SLACK_RELAY_DIRNAME" "$FM_SLACK_CURSOR_BASENAME" 600
 }
 
-# --- deduplicated diagnostics -----------------------------------------------
+# --- deduplicated diagnostics (state/slack-relay/<base>) --------------------
 #
 # An auth or configuration failure is reported once and stays quiet until the
 # condition changes or clears, so a misconfigured home does not wake firstmate
 # every cycle. Same contract as X mode's x-mode-error.
+#
+# The marker shares the relay's 0700 directory with the cursor: a marker that
+# cannot be persisted silently degrades this into emit-every-time, which is the
+# unbounded wake the once-only contract exists to prevent.
 
 fms_error_emit_once() {
-  local state=$1 base=$2 msg=$3
-  if fmx_private_artifact_file_valid "$state" "$base" 600 \
-    && [ "$(cat "$state/$base" 2>/dev/null)" = "$msg" ]; then
+  local dir="$1/$FM_SLACK_RELAY_DIRNAME" base=$2 msg=$3
+  if fmx_private_artifact_file_valid "$dir" "$base" 600 \
+    && [ "$(cat "$dir/$base" 2>/dev/null)" = "$msg" ]; then
     return 0
   fi
   printf '%s\n' "$msg" \
-    | fmx_private_artifact_publish_stdin "$state" "$base" 600 2>/dev/null || true
+    | fmx_private_artifact_publish_stdin "$dir" "$base" 600 2>/dev/null || true
   printf 'slack-mode-error %s\n' "$msg"
 }
 
 fms_error_clear() {
-  local state=$1 base=$2
-  fmx_private_artifact_dir_device "$state" >/dev/null 2>&1 || return 0
-  rm -f "$state/$base" 2>/dev/null || true
+  local dir="$1/$FM_SLACK_RELAY_DIRNAME" base=$2
+  fmx_private_artifact_dir_device "$dir" >/dev/null 2>&1 || return 0
+  rm -f "$dir/$base" 2>/dev/null || true
 }
 
 # --- transport seam ---------------------------------------------------------
@@ -311,9 +338,10 @@ fms_error_clear() {
 # or the elapsed-time budget is spent. That keeps the collected set contiguous
 # down from the newest message, which is what lets the cursor advance safely.
 #
-# The whole walk stays inside FMS_FETCH_BUDGET seconds (default 20, well under
-# the watcher's 30s FM_CHECK_TIMEOUT), because a check that outruns that timeout
-# is killed mid-write and starves the supervision loop. Stopping early is safe:
+# The whole walk stays inside the resolved FMS_BUDGET seconds (FMS_FETCH_BUDGET,
+# default 20, clamped by fms_load_config to 5-25 and so always under the
+# watcher's 30s FM_CHECK_TIMEOUT), because a check that outruns that timeout is
+# killed mid-write and starves the supervision loop. Stopping early is safe:
 # the newest messages are already collected, and the unwalked tail is reported as
 # truncated rather than silently dropped.
 # shellcheck disable=SC2034 # FMS_FETCH_ERROR/FMS_FETCH_TRUNCATED are read by callers after this returns.
@@ -344,9 +372,7 @@ fms_transport_fetch() {
   page_count=0
   latest=
   rc=0
-  budget=${FMS_FETCH_BUDGET:-20}
-  case "$budget" in ''|*[!0-9]*) budget=20 ;; esac
-  [ "$budget" -ge 5 ] 2>/dev/null || budget=20
+  budget=${FMS_BUDGET:-20}
   started=$SECONDS
   while [ "$page_count" -lt "$FMS_PAGES" ]; do
     if [ "$page_count" -gt 0 ] && [ "$((SECONDS - started))" -ge "$budget" ]; then
@@ -443,7 +469,7 @@ fms_transport_fetch() {
 fms_ingest_document() {
   local state=$1 doc=$2
   local cursor newest eligible ts message line
-  local stored=0 first='' extra=0
+  local stored=0 first='' extra=0 accounted='' tab=$'\t'
 
   command -v jq >/dev/null 2>&1 || return 1
   [ -r "$doc" ] || return 1
@@ -469,6 +495,13 @@ fms_ingest_document() {
     return 0
   fi
 
+  # The gate runs ONCE, and this pass emits the gated message objects themselves
+  # (as "<ts><TAB><compact json>") rather than their timestamps. Re-selecting an
+  # object by ts afterwards would match on ts alone, so a document that carried
+  # two objects sharing one ts - which the seam contract permits, even though the
+  # HTTP transport dedupes by ts - could store the ungated one under an eligible
+  # timestamp. jq escapes control characters inside strings, so one message can
+  # never span two lines here.
   eligible=$(jq -r --arg captain "$FMS_CAPTAIN" '
     [ (.messages // [])[]
       | select((.type // "message") == "message")
@@ -478,25 +511,31 @@ fms_ingest_document() {
       | select((.user // "") == $captain)
       | select(((.text // "") | gsub("[[:space:]]+"; "") | length) > 0)
       | select((.ts // "") != "")
-    ] | sort_by(.ts) | .[].ts
+    ] | sort_by(.ts) | .[] | (.ts + "\t" + tojson)
   ' "$doc" 2>/dev/null) || eligible=
 
-  while IFS= read -r ts; do
-    [ -n "$ts" ] || continue
+  while IFS= read -r line; do
+    [ -n "$line" ] || continue
+    ts=${line%%"$tab"*}
+    message=${line#*"$tab"}
     fms_ts_valid "$ts" || continue
     fms_ts_newer "$ts" "$cursor" || continue
-    message=$(jq -c --arg ts "$ts" \
-      'first((.messages // [])[] | select((.ts // "") == $ts))' "$doc" 2>/dev/null) || message=
-    case "$message" in
-      ''|null) return 1 ;;
-    esac
     printf '%s\n' "$message" \
       | fmx_private_artifact_publish_stdin_once "$state/$FM_SLACK_INBOX_DIRNAME" "$ts.json" 600
     case $? in
       0) ;;
-      1) continue ;;   # already stored and still pending: never wake twice
-      *) return 1 ;;
+      1) accounted=$ts; continue ;;   # already stored and still pending: never wake twice
+      # A mid-loop publish failure leaves everything before this message already
+      # committed to the inbox. Advancing the cursor to that point before
+      # reporting the failure keeps it bounded: fms-respond legitimately drains
+      # and deletes those entries, and without the advance the next poll would
+      # refetch and redeliver them.
+      *)
+        [ -z "$accounted" ] || fms_cursor_write "$state" "$accounted" || true
+        return 1
+        ;;
     esac
+    accounted=$ts
     stored=$((stored + 1))
     if [ -z "$first" ]; then first=$ts; else extra=$((extra + 1)); fi
   done <<EOF

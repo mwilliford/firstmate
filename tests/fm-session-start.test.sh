@@ -1253,7 +1253,7 @@ EOF
 
   assert_contains "$out" "FMX: X mode on" "bootstrap did not activate X mode"
   assert_contains "$out" "SUPERVISION OPERATING INSTRUCTIONS - primary harness: claude" "supervision block missing"
-  assert_contains "$out" "- X mode: active" "supervision block did not mention X cadence"
+  assert_contains "$out" "- Relay cadence: active" "supervision block did not mention the relay cadence"
   assert_contains "$out" "Follow the supervision operating instructions block above" "next step did not point back to the emitted supervision block"
 
   pass "session start emits X-mode cadence guidance in the harness supervision block"

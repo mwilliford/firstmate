@@ -204,10 +204,10 @@ test_poll_first_run_seeds_cursor_without_replaying() {
     run_poll "$home" "$fakebin")
   [ -z "$out" ] || fail "first activation must not replay the channel (got: $out)"
   assert_absent "$home/state/slack-inbox" "first activation must store no messages"
-  [ "$(cat "$home/state/slack-cursor")" = 1700000002.000200 ] \
+  [ "$(cat "$home/state/slack-relay/cursor")" = 1700000002.000200 ] \
     || fail "first activation must adopt the channel's newest position"
-  [ "$(path_mode "$home/state")" = 700 ] || fail "relay state must be private"
-  [ "$(path_mode "$home/state/slack-cursor")" = 600 ] || fail "the cursor must be private"
+  [ "$(path_mode "$home/state/slack-relay")" = 700 ] || fail "relay state must be private"
+  [ "$(path_mode "$home/state/slack-relay/cursor")" = 600 ] || fail "the cursor must be private"
   pass "the first poll after activation adopts the channel position and delivers nothing"
 }
 
@@ -252,7 +252,7 @@ test_non_captain_member_is_dropped() {
   assert_absent "$home/state/slack-inbox/1700000006.000600.json" \
     "another channel member's message must never be stored"
   assert_absent "$home/state/slack-inbox" "no inbox is created for an ineligible message"
-  [ "$(cat "$home/state/slack-cursor")" = 1700000006.000600 ] \
+  [ "$(cat "$home/state/slack-relay/cursor")" = 1700000006.000600 ] \
     || fail "an ignored message must still clear the cursor"
   pass "channel membership is not identity: another member's message is dropped entirely"
 }
@@ -319,15 +319,15 @@ test_auth_failure_wakes_once_and_clears() {
   out=$(FAKE_HISTORY_CODE=401 run_poll "$home" "$fakebin")
   [ "$out" = "slack-mode-error Slack returned HTTP 401" ] \
     || fail "an auth failure must wake once with the reason (got: $out)"
-  assert_present "$home/state/slack-poll.error" "an auth failure must write a dedupe marker"
-  [ "$(path_mode "$home/state/slack-poll.error")" = 600 ] || fail "the dedupe marker must be private"
+  assert_present "$home/state/slack-relay/slack-poll.error" "an auth failure must write a dedupe marker"
+  [ "$(path_mode "$home/state/slack-relay/slack-poll.error")" = 600 ] || fail "the dedupe marker must be private"
 
   out=$(FAKE_HISTORY_CODE=401 run_poll "$home" "$fakebin")
   [ -z "$out" ] || fail "a repeated auth failure must stay quiet (got: $out)"
 
   out=$(run_poll "$home" "$fakebin")
   [ -z "$out" ] || fail "recovery must be silent (got: $out)"
-  assert_absent "$home/state/slack-poll.error" "recovery must clear the dedupe marker"
+  assert_absent "$home/state/slack-relay/slack-poll.error" "recovery must clear the dedupe marker"
   pass "an auth failure wakes once, not every poll, and clears on recovery"
 }
 
@@ -342,8 +342,71 @@ test_slack_ok_false_is_reported_once() {
     || fail "an ok:false envelope must be reported with its Slack error (got: $out)"
   out=$(FAKE_HISTORY_BODY='{"ok":false,"error":"missing_scope"}' run_poll "$home" "$fakebin")
   [ -z "$out" ] || fail "a repeated ok:false must stay quiet (got: $out)"
-  assert_absent "$home/state/slack-cursor" "a rejected poll must not seed a cursor"
+  assert_absent "$home/state/slack-relay/cursor" "a rejected poll must not seed a cursor"
   pass "an HTTP 200 ok:false envelope is treated as a failure and reported once"
+}
+
+test_relay_works_on_a_conventional_state_directory() {
+  local home fakebin out body
+  # A real home's state/ is made by a bare `mkdir -p` at the ambient umask, so it
+  # is 0755, not 0700. Every relay artifact is a private artifact whose
+  # CONTAINING directory must be exactly 0700, so anything the relay writes
+  # straight into state/ silently fails on a normal home: the first-activation
+  # cursor never lands, the relay delivers nothing at all, and the diagnostic
+  # dedupe marker degrades into an every-cycle wake. That is why the cursor and
+  # the markers live in the relay's own 0700 subdirectory.
+  #
+  # The other poll cases hide this by letting the private-artifact helper create
+  # state/ itself at 0700, so this one makes state/ first, exactly as bootstrap
+  # and the watcher do.
+  home=$(make_home conventional-state)
+  fakebin=$(make_fake_curl "$home")
+  mkdir -p "$home/state"
+  chmod 755 "$home/state"
+
+  seed_cursor "$home" "$fakebin" 1700000000.000000
+  [ "$(path_mode "$home/state")" = 755 ] \
+    || fail "this case must keep state/ at a normal home's mode"
+  [ "$(path_mode "$home/state/slack-relay")" = 700 ] \
+    || fail "the relay's own state must be private regardless of state/'s mode"
+
+  body=$(history_body "$(captain_message 1700000101.010100 'steer from a normal home')")
+  out=$(FAKE_HISTORY_BODY=$body run_poll "$home" "$fakebin")
+  [ "$out" = "slack-message 1700000101.010100" ] \
+    || fail "a captain message must be delivered on a normal state directory (got: $out)"
+  assert_present "$home/state/slack-inbox/1700000101.010100.json" \
+    "a captain message must be stored on a normal state directory"
+  out=$(FAKE_HISTORY_BODY=$body run_poll "$home" "$fakebin")
+  [ -z "$out" ] || fail "the cursor must persist and suppress the second wake (got: $out)"
+
+  # The dedupe marker has the same directory-mode dependency as the cursor, so a
+  # repeated failure must still report exactly once here.
+  out=$(FAKE_HISTORY_CODE=401 run_poll "$home" "$fakebin")
+  [ "$out" = "slack-mode-error Slack returned HTTP 401" ] \
+    || fail "an auth failure must report once on a normal state directory (got: $out)"
+  out=$(FAKE_HISTORY_CODE=401 run_poll "$home" "$fakebin")
+  [ -z "$out" ] || fail "a repeated auth failure must stay quiet on a normal state directory (got: $out)"
+  pass "the relay delivers and dedupes on a conventional world-readable state directory"
+}
+
+test_persistent_ingest_failure_reports_once() {
+  local home fakebin out body
+  # A blocked inbox is a persistent condition, so it must be reported once and
+  # then stay quiet. It needs its own dedupe marker: sharing the fetch marker
+  # would let each healthy fetch clear it and re-wake firstmate every cycle.
+  home=$(make_home ingest-blocked)
+  fakebin=$(make_fake_curl "$home")
+  seed_cursor "$home" "$fakebin" 1700000000.000000
+  # A plain file where the inbox directory belongs blocks every store.
+  : > "$home/state/slack-inbox"
+
+  body=$(history_body "$(captain_message 1700000111.011100 'cannot be stored')")
+  out=$(FAKE_HISTORY_BODY=$body run_poll "$home" "$fakebin")
+  [ "$out" = "slack-mode-error cannot record a Slack message" ] \
+    || fail "a blocked inbox must be reported (got: $out)"
+  out=$(FAKE_HISTORY_BODY=$body run_poll "$home" "$fakebin")
+  [ -z "$out" ] || fail "a persistent ingest failure must not wake every cycle (got: $out)"
+  pass "a persistent ingest failure is reported once, not on every poll"
 }
 
 test_cursor_survives_restart_without_replay() {
@@ -589,6 +652,11 @@ test_bootstrap_cadence_is_shared_with_x_mode() {
   out=$(FM_HOME="$home" "$ROOT/bin/fm-bootstrap.sh" 2>/dev/null)
   assert_absent "$home/state/x-watch.check.sh" "X mode opt-out must remove its own poll"
   assert_present "$home/config/x-mode.env" "the Slack relay must keep the shared cadence"
+  # The message must name only what was removed: on this home the cadence stayed.
+  assert_contains "$out" "the Slack relay still holds the 30s cadence" \
+    "the X-mode opt-out must not claim a cadence removal it deliberately skipped"
+  assert_not_contains "$out" "default cadence applies" \
+    "the X-mode opt-out must not promise a default cadence this home did not get"
   out=$(FM_HOME="$home" "$ROOT/bin/fm-bootstrap.sh" 2>/dev/null)
   assert_not_contains "$out" "FMX:" "a settled Slack-only home must stay quiet about X mode"
   pass "the 30s cadence is shared: neither relay's opt-out slows the other down"
@@ -646,6 +714,8 @@ test_missing_captain_user_refuses_everything
 test_malformed_configuration_refuses
 test_auth_failure_wakes_once_and_clears
 test_slack_ok_false_is_reported_once
+test_relay_works_on_a_conventional_state_directory
+test_persistent_ingest_failure_reports_once
 test_cursor_survives_restart_without_replay
 test_several_new_messages_wake_once_naming_the_oldest
 test_ingest_is_transport_independent

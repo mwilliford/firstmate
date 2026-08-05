@@ -25,13 +25,17 @@
 # and any app is ignored, never stored, and never wakes firstmate. An unset or
 # malformed FMS_CAPTAIN_USER refuses the whole poll rather than relaxing the gate.
 #
-# Delivery is exactly-once across restarts: state/slack-cursor records the newest
-# timestamp already accounted for, and the first poll after activation adopts the
-# channel's current position without delivering its history.
+# Delivery is exactly-once across restarts: state/slack-relay/cursor records the
+# newest timestamp already accounted for, and the first poll after activation
+# adopts the channel's current position without delivering its history. The
+# relay's own bookkeeping - that cursor and the diagnostic dedupe markers - lives
+# under state/slack-relay/ because these are private artifacts whose containing
+# directory must be mode 0700, which state/ itself is not.
 #
 # Config (home .env, FMS_ENV_FILE, or env): FMS_BOT_TOKEN and FMS_CHANNEL
 # (required), FMS_CAPTAIN_USER (required to deliver anything), FMS_API_URL
-# (default https://slack.com/api), FMS_HISTORY_LIMIT, FMS_HISTORY_MAX_PAGES.
+# (default https://slack.com/api), FMS_HISTORY_LIMIT, FMS_HISTORY_MAX_PAGES,
+# FMS_FETCH_BUDGET.
 # Auth: Authorization: Bearer <token>, sent from a private file so the token
 # never appears in the process arguments.
 set -u
@@ -44,7 +48,12 @@ STATE="${FM_STATE_OVERRIDE:-$FM_HOME/state}"
 # shellcheck source=bin/fm-slack-lib.sh
 . "$SCRIPT_DIR/fm-slack-lib.sh"
 
+# Each condition owns its own dedupe marker. Sharing one base between the fetch
+# and the ingest failure would let a clear on a healthy fetch reset the ingest
+# marker every cycle, so a persistent ingest failure would wake firstmate every
+# 30 seconds instead of once.
 ERROR_BASE=slack-poll.error
+INGEST_ERROR_BASE=slack-poll.ingest-error
 
 fms_load_config
 # Hard no-op when the Slack relay is off: this is what keeps the check inert.
@@ -82,5 +91,8 @@ else
   fms_error_clear "$STATE" slack-poll.truncated
 fi
 
-fms_ingest_document "$STATE" "$DOC_FILE" \
-  || fms_error_emit_once "$STATE" "$ERROR_BASE" "cannot record a Slack message"
+if fms_ingest_document "$STATE" "$DOC_FILE"; then
+  fms_error_clear "$STATE" "$INGEST_ERROR_BASE"
+else
+  fms_error_emit_once "$STATE" "$INGEST_ERROR_BASE" "cannot record a Slack message"
+fi

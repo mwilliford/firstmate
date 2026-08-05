@@ -71,7 +71,7 @@ Never widen it yourself, and never infer a wider limit from a previous message t
    A promise with no dispatch behind it is the exact failure this guards against.
    Record the originating `<ts>` in the task's backlog note so the completion reply can find the thread again.
 6. **Clear the message** once it is answered or deliberately skipped: `rm state/slack-inbox/<ts>.json`.
-   The durable cursor, not the inbox file, is what prevents redelivery, so removing it is safe and is what keeps the next wake honest.
+   The durable cursor in `state/slack-relay/cursor`, not the inbox file, is what prevents redelivery, so removing it is safe and is what keeps the next wake honest.
 
 ## Milestones and completion
 

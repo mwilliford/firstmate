@@ -284,7 +284,8 @@ The relay's authority is exactly X mode's: reversible lifecycle work and replies
 
 Dispatch reuses existing mechanism rather than adding a control plane.
 Bootstrap generates `state/slack-watch.check.sh` and binds it with `bin/fm-check-register.sh`, so the watcher runs it through the same hash-validated registered custom-check path any other intentional check uses, and both relays share the one generated 30-second cadence artifact.
-Delivery is made exactly-once by a durable cursor in `state/slack-cursor` rather than by inbox bookkeeping, so a restart never replays the channel and an ignored message still clears.
+Delivery is made exactly-once by a durable cursor in `state/slack-relay/cursor` rather than by inbox bookkeeping, so a restart never replays the channel and an ignored message still clears.
+That cursor and the relay's diagnostic dedupe markers share one relay-owned `state/slack-relay/` directory because each is written as a private artifact, whose containing directory must be mode `0700`; `state/` itself is created at the ambient umask and is not.
 New messages are stored as `state/slack-inbox/<ts>.json` and produce one bounded wake line regardless of how many arrived.
 
 Fetching is deliberately isolated behind a seam so the transport can change without touching what the messages mean.

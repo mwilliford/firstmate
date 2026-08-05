@@ -107,7 +107,7 @@ state/               volatile runtime signals; gitignored
   procevent/         registered process-to-event sources, one private record per canonical source id; written only by bin/fm-procevent.sh, and their presence alone keeps supervision required (section 13)
   procevent-inbox/   private captured results and their durable handled-acknowledgement markers; source output lives here and never in an event line
   x-inbox/           generated X-mode pending mention payloads; fmx-respond drains it (section 14)
-  slack-inbox/ slack-outbox/ slack-cursor  generated Slack relay pending captain messages, dry-run reply previews, and the exactly-once delivery cursor; fms-respond drains the inbox
+  slack-inbox/ slack-outbox/ slack-relay/  generated Slack relay pending captain messages, dry-run reply previews, and the relay's own private bookkeeping (the exactly-once delivery cursor and diagnostic dedupe markers); fms-respond drains the inbox
   x-context/         generated X-mode durable per-request reply context and one-wake offer markers, keyed by request_id; survives inbox cleanup and expires within seven days (section 14; bin/fm-x-lib.sh)
   x-outbox/          generated X-mode dry-run reply and dismiss previews; inspect it when FMX_DRY_RUN is set (section 14)
   public-followup/   generated private transport for promised public replies: commitment registrations, typed terminal-result inbox, accepted/rejected ledgers (section 14; bin/fm-public-followup.sh)
