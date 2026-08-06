@@ -82,6 +82,9 @@ What the grant does depend on is the agent's working directory.
 `<worktree>/.claude/settings.local.json` is discovered from the directory claude starts in, so the same command run from a directory other than that worktree was refused with `"permission_denials": ["Write"]` and created nothing, while the grant file sat untouched in the worktree.
 A spawn whose agent does not actually start in the worktree recorded in `state/<id>.meta` therefore meets the full prompt even though the grant was written correctly.
 That divergence is a spawn-geometry defect rather than a permission-syntax one, and it is tracked separately; the grant itself is correct wherever the geometry holds.
+Re-verified 2026-08-05 against claude 2.1.222 as an isolated variable: with the grant present and unchanged in the worktree, the write that succeeds from the worktree is refused with `"permission_denials": ["Write"]` when the identical command runs from the project checkout instead.
+`tests/fm-launch-gates-live-e2e.test.sh` now holds that case, so a release that changed where settings are discovered from would fail the guard rather than leave this paragraph to rot.
+This is the condition under which the pre-authorization is written correctly and still buys nothing, so it is the first thing to check when a worker reports repeat prompts on a path the settings file already names.
 
 The brief hands the worker the logical `$DATA/<task-id>` path, which diverges from the physically-resolved one whenever `FM_HOME` or `FM_DATA_OVERRIDE` carries a symlinked component.
 `bin/fm-spawn.sh` emits the rules and the `additionalDirectories` entry for both spellings when they differ, and one set when they are identical.

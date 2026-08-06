@@ -110,13 +110,13 @@ claude_denials() {  # <json-output> <label>
 # FIRSTMATE'S OWN artifact grants - not what a broad user-level allow rule or an
 # available bypass mode happens to mask.
 probe_claude() {
-  local case_dir home wt id=live-gate-claude taskdir other tasktmp out denials rec
+  local case_dir home proj wt id=live-gate-claude taskdir other tasktmp out denials rec
   if ! command -v claude >/dev/null 2>&1; then
     note_absent claude "binary not installed"
     return 0
   fi
   rec=$(generate_spawn_artifacts claude-live claude "$id")
-  IFS='|' read -r case_dir home _ wt <<EOF
+  IFS='|' read -r case_dir home proj wt <<EOF
 $rec
 EOF
   taskdir="$(cd "$home/data/$id" && pwd -P)"
@@ -143,6 +143,26 @@ EOF
     || fail "claude $(claude --version): writing this task's own report was gated ($denials)"
   [ "$(cat "$taskdir/report.md")" = goodbye ] \
     || fail "claude $(claude --version): the follow-up edit to the report did not land"
+
+  # Where the agent starts is part of the grant. The identical write that just
+  # succeeded is refused when it runs from outside the worktree holding the
+  # settings file, because that is the only directory the grant is discovered
+  # from. This is the condition under which a correctly written grant is still
+  # ineffective, so it is measured rather than assumed: a spawn whose agent does
+  # not start in the worktree recorded in state/<id>.meta meets the full prompt.
+  # The artifact stays in place and untouched here, so the refusal isolates the
+  # working directory rather than repeating the negative control above.
+  rm -f "$taskdir/report.md"
+  [ -e "$wt/.claude/settings.local.json" ] \
+    || fail "claude $(claude --version): the grant file vanished before the working-directory probe"
+  out=$( cd "$proj" && claude --setting-sources project,local --permission-mode default \
+    -p "Use the Write tool to create $taskdir/report.md containing the single line hello. Then stop." \
+    --output-format json 2>/dev/null )
+  denials=$(claude_denials "$out" "the out-of-worktree write")
+  [ ! -e "$taskdir/report.md" ] \
+    || fail "claude $(claude --version): the grant now reaches an agent started outside its worktree; re-verify the spawn-geometry dependence in docs/verification/harness-launch-gates.md"
+  [ -n "$denials" ] \
+    || fail "claude $(claude --version): the out-of-worktree write was not refused, so the recorded working-directory dependence no longer holds"
 
   # The per-task temp root fm-spawn provisions: a worker keeping probe clients and
   # scratch artifacts there is using what the spawn handed it, and every write to
@@ -185,7 +205,7 @@ EOF
     || fail "claude $(claude --version): the sibling-directory write was not refused by permissions"
 
   CHECKED=$((CHECKED + 1))
-  pass "claude $(claude --version) writes and re-edits this task's own report and temp root, and nothing else"
+  pass "claude $(claude --version) writes and re-edits this task's own report and temp root from its own worktree, and nothing else from anywhere else"
 }
 
 # --- codex: directory trust on a repository it has not seen -----------------
